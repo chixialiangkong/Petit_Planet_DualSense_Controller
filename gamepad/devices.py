@@ -1,0 +1,657 @@
+"""多协议原生手柄发现与读取。
+
+三条原生 Windows 通道协同，插上即自动识别（免 Steam / 免 DS4Windows）：
+1. XInput（xinput1_4.dll）：Xbox 全系与 XInput 模式国产手柄，支持电量与震动；
+2. 原生 HID（hid.dll + setupapi.dll + HidP_GetCaps）：按 UsagePage=0x01 / Usage=0x04|0x05
+   精准定位手柄集合，直连 DualSense、DualShock 4、Switch Pro（USB 与蓝牙均支持）；
+3. WinMM（winmm.dll joyGetPosEx）：兼容传统 DirectInput 手柄。
+"""
+from __future__ import annotations
+
+import ctypes
+import sys
+import threading
+import time
+from ctypes import wintypes
+
+from .hid_native import NativeHidReader, supports_native_hid
+from .model import Button, Device, Kind, Reading
+from .profiles import MICROSOFT_VID, NINTENDO_VID, SONY_VID, classify_detail
+
+MAX_CONTROLLERS = 4
+HIDP_STATUS_SUCCESS = 0x00110000
+
+
+class XINPUT_GAMEPAD(ctypes.Structure):
+    _fields_ = [
+        ("wButtons", wintypes.WORD),
+        ("bLeftTrigger", ctypes.c_ubyte),
+        ("bRightTrigger", ctypes.c_ubyte),
+        ("sThumbLX", ctypes.c_short),
+        ("sThumbLY", ctypes.c_short),
+        ("sThumbRX", ctypes.c_short),
+        ("sThumbRY", ctypes.c_short),
+    ]
+
+
+class XINPUT_STATE(ctypes.Structure):
+    _fields_ = [("dwPacketNumber", wintypes.DWORD), ("Gamepad", XINPUT_GAMEPAD)]
+
+
+class XINPUT_VIBRATION(ctypes.Structure):
+    _fields_ = [
+        ("wLeftMotorSpeed", wintypes.WORD),
+        ("wRightMotorSpeed", wintypes.WORD),
+    ]
+
+
+class XINPUT_BATTERY_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BatteryType", ctypes.c_ubyte),
+        ("BatteryLevel", ctypes.c_ubyte),
+    ]
+
+
+class JOYINFOEX(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("dwXpos", wintypes.DWORD),
+        ("dwYpos", wintypes.DWORD),
+        ("dwZpos", wintypes.DWORD),
+        ("dwRpos", wintypes.DWORD),
+        ("dwUpos", wintypes.DWORD),
+        ("dwVpos", wintypes.DWORD),
+        ("dwButtons", wintypes.DWORD),
+        ("dwButtonNumber", wintypes.DWORD),
+        ("dwPOV", wintypes.DWORD),
+        ("dwReserved1", wintypes.DWORD),
+        ("dwReserved2", wintypes.DWORD),
+    ]
+
+
+class HIDP_CAPS(ctypes.Structure):
+    _fields_ = [
+        ("Usage", wintypes.USHORT),
+        ("UsagePage", wintypes.USHORT),
+        ("InputReportByteLength", wintypes.USHORT),
+        ("OutputReportByteLength", wintypes.USHORT),
+        ("FeatureReportByteLength", wintypes.USHORT),
+        ("Reserved", wintypes.USHORT * 17),
+        ("NumberLinkCollectionNodes", wintypes.USHORT),
+        ("NumberInputButtonCaps", wintypes.USHORT),
+        ("NumberInputValueCaps", wintypes.USHORT),
+        ("NumberInputDataIndices", wintypes.USHORT),
+        ("NumberOutputButtonCaps", wintypes.USHORT),
+        ("NumberOutputValueCaps", wintypes.USHORT),
+        ("NumberOutputDataIndices", wintypes.USHORT),
+        ("NumberFeatureButtonCaps", wintypes.USHORT),
+        ("NumberFeatureValueCaps", wintypes.USHORT),
+        ("NumberFeatureDataIndices", wintypes.USHORT),
+    ]
+
+
+BUTTON_BITS = (
+    (0x0001, Button.DPAD_UP),
+    (0x0002, Button.DPAD_DOWN),
+    (0x0004, Button.DPAD_LEFT),
+    (0x0008, Button.DPAD_RIGHT),
+    (0x0010, Button.START),
+    (0x0020, Button.BACK),
+    (0x0040, Button.L3),
+    (0x0080, Button.R3),
+    (0x0100, Button.L1),
+    (0x0200, Button.R1),
+    (0x1000, Button.SOUTH),
+    (0x2000, Button.EAST),
+    (0x4000, Button.WEST),
+    (0x8000, Button.NORTH),
+)
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class SP_DEVICE_INTERFACE_DATA(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("InterfaceClassGuid", GUID),
+        ("Flags", wintypes.DWORD),
+        ("Reserved", ctypes.c_void_p),
+    ]
+
+
+class HIDD_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [
+        ("Size", wintypes.ULONG),
+        ("VendorID", wintypes.USHORT),
+        ("ProductID", wintypes.USHORT),
+        ("VersionNumber", wintypes.USHORT),
+    ]
+
+
+class SP_DEVINFO_DATA(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("ClassGuid", GUID),
+        ("DevInst", wintypes.DWORD),
+        ("Reserved", ctypes.c_void_p),
+    ]
+
+
+DIGCF_PRESENT = 0x02
+DIGCF_DEVICEINTERFACE = 0x10
+SPDRP_DEVICEDESC = 0x00000000
+SPDRP_FRIENDLYNAME = 0x0000000C
+FILE_SHARE_READ = 0x01
+FILE_SHARE_WRITE = 0x02
+OPEN_EXISTING = 3
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+JOY_RETURNALL = 0x000000FF
+
+PAD_KEYWORDS = (
+    "xbox", "dualsense", "dualshock", "playstation", "switch", "joy-con",
+    "pro controller", "gamepad", "controller", "手柄", "8bitdo", "betop",
+    "beitong", "北通", "gamesir", "盖世小鸡", "flydigi", "飞智", "direwolf",
+    "vader", "apex", "bigbigwon", "墨将", "gulikit", "谷粒", "machenike",
+    "雷神", "mobapad", "魔派", "hori", "powera", "easysmx", "iine", "pxn",
+    "wireless controller",
+)
+
+KNOWN_PAD_VIDS = frozenset({SONY_VID, NINTENDO_VID, MICROSOFT_VID})
+
+
+def _load_xinput():
+    if sys.platform != "win32":
+        return None
+    for name in ("xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"):
+        try:
+            dll = ctypes.WinDLL(name)
+        except OSError:
+            continue
+        dll.XInputGetState.argtypes = [wintypes.DWORD, ctypes.POINTER(XINPUT_STATE)]
+        dll.XInputGetState.restype = wintypes.DWORD
+        if hasattr(dll, "XInputSetState"):
+            dll.XInputSetState.argtypes = [wintypes.DWORD, ctypes.POINTER(XINPUT_VIBRATION)]
+            dll.XInputSetState.restype = wintypes.DWORD
+        if hasattr(dll, "XInputGetBatteryInformation"):
+            dll.XInputGetBatteryInformation.argtypes = [
+                wintypes.DWORD, ctypes.c_ubyte, ctypes.POINTER(XINPUT_BATTERY_INFORMATION)
+            ]
+            dll.XInputGetBatteryInformation.restype = wintypes.DWORD
+        return dll
+    return None
+
+
+def _load_winmm():
+    if sys.platform != "win32":
+        return None
+    try:
+        dll = ctypes.WinDLL("winmm")
+        dll.joyGetPosEx.argtypes = [wintypes.UINT, ctypes.POINTER(JOYINFOEX)]
+        dll.joyGetPosEx.restype = wintypes.DWORD
+        return dll
+    except OSError:
+        return None
+
+
+XINPUT = _load_xinput()
+WINMM = _load_winmm()
+
+
+def _hid_guid() -> GUID | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        hid = ctypes.WinDLL("hid")
+        guid = GUID()
+        hid.HidD_GetHidGuid(ctypes.byref(guid))
+        return guid
+    except OSError:
+        return None
+
+
+def _read_hid_meta(path: str) -> dict | None:
+    """以只读元数据模式 (dwDesiredAccess=0) 查询 HID VID/PID、产品名与 UsagePage/Usage。"""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    hid = ctypes.WinDLL("hid", use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    hid.HidD_GetPreparsedData.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p)]
+    hid.HidD_FreePreparsedData.argtypes = [ctypes.c_void_p]
+    hid.HidP_GetCaps.argtypes = [ctypes.c_void_p, ctypes.POINTER(HIDP_CAPS)]
+
+    handle = kernel32.CreateFileW(
+        path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None, OPEN_EXISTING, 0, None,
+    )
+    if handle in (None, INVALID_HANDLE_VALUE, ctypes.c_void_p(-1).value):
+        return None
+    try:
+        attrs = HIDD_ATTRIBUTES(Size=ctypes.sizeof(HIDD_ATTRIBUTES))
+        if not hid.HidD_GetAttributes(wintypes.HANDLE(handle), ctypes.byref(attrs)):
+            return None
+
+        pbuf = ctypes.create_unicode_buffer(256)
+        product = ""
+        if hid.HidD_GetProductString(wintypes.HANDLE(handle), pbuf, ctypes.sizeof(pbuf)):
+            product = pbuf.value.strip("\x00 ").strip()
+
+        mbuf = ctypes.create_unicode_buffer(256)
+        manufacturer = ""
+        if hid.HidD_GetManufacturerString(wintypes.HANDLE(handle), mbuf, ctypes.sizeof(mbuf)):
+            manufacturer = mbuf.value.strip("\x00 ").strip()
+
+        usage_page = 0
+        usage = 0
+        input_len = 0
+        pp = ctypes.c_void_p()
+        if hid.HidD_GetPreparsedData(wintypes.HANDLE(handle), ctypes.byref(pp)):
+            try:
+                caps = HIDP_CAPS()
+                if hid.HidP_GetCaps(pp, ctypes.byref(caps)) == HIDP_STATUS_SUCCESS:
+                    usage_page = int(caps.UsagePage)
+                    usage = int(caps.Usage)
+                    input_len = int(caps.InputReportByteLength)
+            finally:
+                hid.HidD_FreePreparsedData(pp)
+
+        full_name = product
+        if manufacturer and product and manufacturer.lower() not in product.lower():
+            if any(k in manufacturer.lower() for k in ("flydigi", "gamesir", "betop", "beitong", "8bitdo", "gulikit", "bigbig", "machenike", "mobapad")):
+                full_name = f"{manufacturer} {product}"
+
+        return {
+            "vid": int(attrs.VendorID),
+            "pid": int(attrs.ProductID),
+            "product": full_name or manufacturer,
+            "manufacturer": manufacturer,
+            "usage_page": usage_page,
+            "usage": usage,
+            "input_len": input_len,
+            "path": path,
+        }
+    finally:
+        kernel32.CloseHandle(wintypes.HANDLE(handle))
+
+
+def list_hid_pads() -> list[dict]:
+    """枚举当前在线的 HID 游戏控制器设备（优先筛选 UsagePage=0x01, Usage=0x04/0x05）。"""
+    guid = _hid_guid()
+    if guid is None:
+        return []
+    try:
+        setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
+    except OSError:
+        return []
+    setupapi.SetupDiGetClassDevsW.restype = wintypes.HANDLE
+    handle = setupapi.SetupDiGetClassDevsW(
+        ctypes.byref(guid), None, None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
+    )
+    if handle in (None, INVALID_HANDLE_VALUE, ctypes.c_void_p(-1).value):
+        return []
+
+    found: list[dict] = []
+    seen_paths: set[str] = set()
+    cb_detail = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+    try:
+        index = 0
+        while index < 512:
+            data = SP_DEVICE_INTERFACE_DATA()
+            data.cbSize = ctypes.sizeof(SP_DEVICE_INTERFACE_DATA)
+            if not setupapi.SetupDiEnumDeviceInterfaces(
+                wintypes.HANDLE(handle), None, ctypes.byref(guid), index, ctypes.byref(data)
+            ):
+                break
+            index += 1
+            required = wintypes.DWORD(0)
+            setupapi.SetupDiGetDeviceInterfaceDetailW(
+                wintypes.HANDLE(handle), ctypes.byref(data), None, 0,
+                ctypes.byref(required), None,
+            )
+            if required.value < 8:
+                continue
+            buffer = ctypes.create_string_buffer(required.value)
+            ctypes.memmove(buffer, ctypes.byref(wintypes.DWORD(cb_detail)), 4)
+            devinfo = SP_DEVINFO_DATA(cbSize=ctypes.sizeof(SP_DEVINFO_DATA))
+            if not setupapi.SetupDiGetDeviceInterfaceDetailW(
+                wintypes.HANDLE(handle), ctypes.byref(data), buffer, required.value,
+                ctypes.byref(required), ctypes.byref(devinfo),
+            ):
+                continue
+            # DevicePath 从缓冲区偏移 4 字节处开始（UTF-16LE NUL 结尾完整路径）
+            path = ctypes.wstring_at(ctypes.addressof(buffer) + 4)
+            if not path or path.lower() in seen_paths:
+                continue
+            seen_paths.add(path.lower())
+
+            meta = _read_hid_meta(path)
+            if meta is None:
+                continue
+            is_gamepad_usage = meta["usage_page"] == 0x01 and meta["usage"] in (0x04, 0x05)
+            if not is_gamepad_usage:
+                # 忽略耳机音量键、鼠标/键盘子集合、厂商配置通道，避免误抓非手柄句柄
+                continue
+            # 若 HID ProductString 缺失或仅为通用 XInput 描述，尝试补查注册表 FriendlyName
+            if not meta["product"] or "xinput" in meta["product"].lower() or "hid-compliant" in meta["product"].lower():
+                for prop in (SPDRP_FRIENDLYNAME, SPDRP_DEVICEDESC):
+                    pbuf = ctypes.create_unicode_buffer(256)
+                    if setupapi.SetupDiGetDeviceRegistryPropertyW(
+                        wintypes.HANDLE(handle), ctypes.byref(devinfo), prop,
+                        None, pbuf, ctypes.sizeof(pbuf), None,
+                    ):
+                        val = pbuf.value.strip()
+                        if val and "hid-compliant" not in val.lower() and "符合 hid" not in val.lower():
+                            meta["product"] = val
+                            break
+            found.append(meta)
+    finally:
+        setupapi.SetupDiDestroyDeviceInfoList(wintypes.HANDLE(handle))
+    return found
+
+
+class XInputBackend:
+    """读取 XInput 槽位状态，并支持标准电量查询与震动反馈。"""
+
+    def __init__(self) -> None:
+        self.dll = XINPUT
+        self.available = self.dll is not None
+
+    def state(self, index: int) -> XINPUT_STATE | None:
+        if not self.available:
+            return None
+        state = XINPUT_STATE()
+        if self.dll.XInputGetState(index, ctypes.byref(state)) != 0:
+            return None
+        return state
+
+    def battery(self, index: int) -> int | None:
+        if not self.available or not hasattr(self.dll, "XInputGetBatteryInformation"):
+            return None
+        info = XINPUT_BATTERY_INFORMATION()
+        if self.dll.XInputGetBatteryInformation(index, 0, ctypes.byref(info)) != 0:
+            return None
+        if info.BatteryType == 1:
+            return 100
+        if info.BatteryType in (2, 3):
+            return {0: 10, 1: 35, 2: 70, 3: 100}.get(info.BatteryLevel)
+        return None
+
+    def rumble(self, index: int, strength: float = 0.45, duration: float = 0.22) -> bool:
+        if not self.available or not hasattr(self.dll, "XInputSetState"):
+            return False
+        speed = max(0, min(65535, int(strength * 65535)))
+        vib = XINPUT_VIBRATION(wLeftMotorSpeed=speed, wRightMotorSpeed=int(speed * 0.7))
+        if self.dll.XInputSetState(index, ctypes.byref(vib)) != 0:
+            return False
+
+        def _stop() -> None:
+            time.sleep(max(0.05, min(0.8, duration)))
+            zero = XINPUT_VIBRATION(0, 0)
+            self.dll.XInputSetState(index, ctypes.byref(zero))
+
+        threading.Thread(target=_stop, daemon=True).start()
+        return True
+
+    def read(self, index: int, *, device: Device | None = None) -> Reading:
+        state = self.state(index)
+        if state is None:
+            return Reading(connected=False)
+        pad = state.Gamepad
+        pressed = frozenset(button for bit, button in BUTTON_BITS if pad.wButtons & bit)
+        return Reading(
+            connected=True,
+            name=device.name if device else "XInput 手柄",
+            kind=device.kind if device else Kind.XBOX,
+            pressed=pressed,
+            left_x=max(-1.0, min(1.0, pad.sThumbLX / 32767.0)),
+            left_y=max(-1.0, min(1.0, pad.sThumbLY / 32767.0)),
+            right_x=max(-1.0, min(1.0, pad.sThumbRX / 32767.0)),
+            right_y=max(-1.0, min(1.0, pad.sThumbRY / 32767.0)),
+            left_trigger=pad.bLeftTrigger / 255.0,
+            right_trigger=pad.bRightTrigger / 255.0,
+        )
+
+
+class WinMMBackend:
+    """DirectInput / 传统 USB 手柄回退通道（Windows 标准 winmm.dll）。"""
+
+    _WINMM_BUTTONS = (
+        (0x0001, Button.SOUTH),
+        (0x0002, Button.EAST),
+        (0x0004, Button.WEST),
+        (0x0008, Button.NORTH),
+        (0x0010, Button.L1),
+        (0x0020, Button.R1),
+        (0x0040, Button.BACK),
+        (0x0080, Button.START),
+        (0x0100, Button.L3),
+        (0x0200, Button.R3),
+    )
+
+    def __init__(self) -> None:
+        self.dll = WINMM
+        self.available = self.dll is not None
+
+    def probe(self, index: int) -> JOYINFOEX | None:
+        if not self.available:
+            return None
+        info = JOYINFOEX(dwSize=ctypes.sizeof(JOYINFOEX), dwFlags=JOY_RETURNALL)
+        if self.dll.joyGetPosEx(index, ctypes.byref(info)) != 0:
+            return None
+        return info
+
+    def read(self, index: int, *, device: Device | None = None) -> Reading:
+        info = self.probe(index)
+        if info is None:
+            return Reading(connected=False)
+        pressed = {btn for bit, btn in self._WINMM_BUTTONS if info.dwButtons & bit}
+        pov = info.dwPOV
+        if pov != 0xFFFF and pov <= 36000:
+            sector = int(((pov + 2250) % 36000) // 4500)
+            if sector in (7, 0, 1):
+                pressed.add(Button.DPAD_UP)
+            if sector in (1, 2, 3):
+                pressed.add(Button.DPAD_RIGHT)
+            if sector in (3, 4, 5):
+                pressed.add(Button.DPAD_DOWN)
+            if sector in (5, 6, 7):
+                pressed.add(Button.DPAD_LEFT)
+        return Reading(
+            connected=True,
+            name=device.name if device else "DirectInput 手柄",
+            kind=device.kind if device else Kind.XBOX,
+            pressed=frozenset(pressed),
+            left_x=max(-1.0, min(1.0, (info.dwXpos - 32767.5) / 32767.5)),
+            left_y=max(-1.0, min(1.0, -(info.dwYpos - 32767.5) / 32767.5)),
+            right_x=max(-1.0, min(1.0, (info.dwRpos - 32767.5) / 32767.5)),
+            right_y=max(-1.0, min(1.0, -(info.dwUpos - 32767.5) / 32767.5)),
+            left_trigger=max(0.0, min(1.0, (info.dwZpos - 32767.5) / 32767.5)),
+            right_trigger=max(0.0, min(1.0, (32767.5 - info.dwZpos) / 32767.5)),
+        )
+
+
+def _rank(pad: dict) -> int:
+    """Sony / Nintendo 设备优先配对，其次国产 / 第三方。"""
+    return 0 if int(pad.get("vid", 0) or 0) in (SONY_VID, NINTENDO_VID) else 1
+
+
+def pair_slots(slots: list[int], pads: list[dict]) -> dict[int, dict]:
+    """把 HID 设备信息配到 XInput 槽位上，返回 {槽位: 设备信息}。"""
+    pairs: dict[int, dict] = {}
+    taken: set[int] = set()
+    for slot in slots:
+        if slot < len(pads) and int(pads[slot].get("vid", 0) or 0):
+            pairs[slot] = pads[slot]
+            taken.add(slot)
+    rest = [pad for index, pad in enumerate(pads) if index not in taken]
+    rest.sort(key=_rank)
+    for slot in slots:
+        if slot in pairs:
+            continue
+        if rest:
+            pairs[slot] = rest.pop(0)
+    return pairs
+
+
+def discover(
+    backend: XInputBackend | None = None,
+    *,
+    hid_pads: list[dict] | None = None,
+    include_native_hid: bool = True,
+) -> list[Device]:
+    """列出所有在线手柄（XInput + 原生 HID DualSense / DS4 / Switch Pro）。"""
+    backend = backend or XInputBackend()
+    slots = [index for index in range(MAX_CONTROLLERS) if backend.state(index) is not None]
+    pads = list_hid_pads() if hid_pads is None else list(hid_pads)
+    devices: list[Device] = []
+    used_hid_keys: set[tuple[int, int]] = set()
+
+    if slots:
+        # XInput 槽位只优先匹配非原生 HID 设备，或与槽位对齐的设备
+        xinput_candidates = [p for p in pads if not supports_native_hid(int(p.get("vid", 0) or 0), int(p.get("pid", 0) or 0))]
+        pool = xinput_candidates if len(xinput_candidates) >= len(slots) else pads
+        pairs = pair_slots(slots, pool)
+        for index in slots:
+            info = pairs.get(index, {})
+            vid = int(info.get("vid", 0) or 0)
+            pid = int(info.get("pid", 0) or 0)
+            product = str(info.get("product", "") or "")
+            path = str(info.get("path", "") or "")
+            kind, name, vendor, domestic = classify_detail(vid, pid, product)
+            battery = backend.battery(index) if hasattr(backend, "battery") else None
+            devices.append(
+                Device(
+                    index=index,
+                    kind=kind,
+                    name=name,
+                    vendor=vendor,
+                    domestic=domestic,
+                    vid=vid,
+                    pid=pid,
+                    transport="xinput",
+                    path=path,
+                    battery=battery,
+                    native_hid=False,
+                )
+            )
+            if vid:
+                used_hid_keys.add((vid, pid))
+
+    if include_native_hid:
+        native_idx = 0
+        seen_vid_pid: set[tuple[int, int]] = set()
+        for pad in pads:
+            vid = int(pad.get("vid", 0) or 0)
+            pid = int(pad.get("pid", 0) or 0)
+            path = str(pad.get("path", "") or "")
+            if not supports_native_hid(vid, pid):
+                continue
+            if (vid, pid) in used_hid_keys or (vid, pid) in seen_vid_pid:
+                continue
+            seen_vid_pid.add((vid, pid))
+            kind, name, vendor, domestic = classify_detail(vid, pid, str(pad.get("product", "") or ""))
+            devices.append(
+                Device(
+                    index=native_idx,
+                    kind=kind,
+                    name=name,
+                    vendor=vendor,
+                    domestic=domestic,
+                    vid=vid,
+                    pid=pid,
+                    transport="hid",
+                    path=path,
+                    native_hid=True,
+                )
+            )
+            native_idx += 1
+
+    return devices
+
+
+class GamepadManager:
+    """统一管理 XInput、原生 HID（DualSense/DS4/Switch Pro）与 WinMM 回退读取。"""
+
+    def __init__(self, xinput: XInputBackend | None = None, winmm: WinMMBackend | None = None) -> None:
+        self.xinput = xinput or XInputBackend()
+        self.winmm = winmm or WinMMBackend()
+        self._hid_readers: dict[str, NativeHidReader] = {}
+
+    def scan(self) -> list[Device]:
+        pads = list_hid_pads()
+        devices = discover(self.xinput, hid_pads=pads)
+        active_paths: set[str] = set()
+
+        for dev in devices:
+            if dev.native_hid and dev.path:
+                active_paths.add(dev.path)
+                reader = self._hid_readers.get(dev.path)
+                if reader is None or not reader.connected:
+                    if reader is not None:
+                        reader.close()
+                    reader = NativeHidReader(dev.path, dev.vid, dev.pid, dev.name)
+                    if reader.start():
+                        self._hid_readers[dev.path] = reader
+                    else:
+                        reader = None
+                if reader is not None:
+                    dev.transport = reader.transport
+                    dev.battery = reader.battery
+
+        for stale in list(self._hid_readers):
+            if stale not in active_paths:
+                self._hid_readers.pop(stale).close()
+
+        # 若 XInput 与原生 HID 均无设备，尝试 WinMM 兼容通道，并尽量用 HID 产品名识别国产手柄
+        if not devices and self.winmm.available:
+            for slot in range(MAX_CONTROLLERS):
+                if self.winmm.probe(slot) is not None:
+                    info = pads[slot] if slot < len(pads) else (pads[0] if pads else {})
+                    vid = int(info.get("vid", 0) or 0)
+                    pid = int(info.get("pid", 0) or 0)
+                    product = str(info.get("product", "") or "")
+                    kind, name, vendor, domestic = classify_detail(vid, pid, product)
+                    devices.append(
+                        Device(
+                            index=slot,
+                            kind=kind,
+                            name=name if (vid or product) else f"DirectInput 手柄 #{slot + 1}",
+                            vendor=vendor,
+                            domestic=domestic,
+                            vid=vid,
+                            pid=pid,
+                            transport="winmm",
+                        )
+                    )
+        return devices
+
+    def read(self, device: Device) -> Reading:
+        if device.native_hid and device.path in self._hid_readers:
+            reader = self._hid_readers[device.path]
+            device.transport = reader.transport
+            device.battery = reader.battery
+            return reader.read()
+        if device.transport == "winmm":
+            return self.winmm.read(device.index, device=device)
+        device.battery = self.xinput.battery(device.index)
+        return self.xinput.read(device.index, device=device)
+
+    def rumble(self, device: Device | None, strength: float = 0.45, duration: float = 0.22) -> bool:
+        if device is None:
+            return False
+        if device.native_hid and device.path in self._hid_readers:
+            return self._hid_readers[device.path].rumble(strength, duration)
+        if device.transport == "xinput":
+            return self.xinput.rumble(device.index, strength, duration)
+        return False
+
+    def close(self) -> None:
+        for reader in self._hid_readers.values():
+            reader.close()
+        self._hid_readers.clear()

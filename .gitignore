@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+bindings.json
+android/petitpad.keystore
+android/assets/index.html

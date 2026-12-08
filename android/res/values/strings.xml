@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PetitPad</string>
+    <string name="a11y_label">PetitPad 手柄触控映射服务</string>
+    <string name="a11y_desc">免 Root 将蓝牙/USB 手柄按键、组合键与 DualSense 触控板手势映射为《星布谷地》屏幕触控操作。不修改游戏文件。</string>
+</resources>
