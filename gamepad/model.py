@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from enum import Enum
 
@@ -110,10 +111,19 @@ class Device:
     native_hid: bool = False
     vendor: str = ""
     domestic: bool = False
+    serial: str = ""
 
     @property
     def device_id(self) -> str:
         if self.native_hid:
+            stable = ""
+            if self.serial:
+                stable = f"serial:{self.serial.strip().lower()}"
+            elif self.path:
+                stable = f"path:{self.path.strip().lower()}"
+            if stable:
+                digest = hashlib.sha1(stable.encode("utf-8")).hexdigest()[:12]
+                return f"hid:{self.vid:04X}:{self.pid:04X}:{digest}"
             return f"hid:{self.vid:04X}:{self.pid:04X}:{self.index}"
         return f"{self.transport}:{self.index}"
 

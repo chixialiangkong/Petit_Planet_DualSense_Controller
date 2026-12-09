@@ -333,6 +333,7 @@ public final class PadState {
     private boolean invertY = false;
     private boolean nintendoConfirmEast = false;
     private boolean targetAnyWindow = false;
+    private String targetPackage = "";
     private boolean autoAltMouseMode = false;
 
     // ChordResolver 状态
@@ -405,6 +406,7 @@ public final class PadState {
             }
         } catch (Exception ignored) {
         }
+        sanitizeIncompatibleBindings(bindings);
     }
 
     private void saveToPrefsLocked() {
@@ -447,20 +449,210 @@ public final class PadState {
         return clean.size() == 1 ? clean.get(0) : (clean.get(0) + "+" + clean.get(1));
     }
 
+    public static String validateBindings(Map<String, String> candidate) {
+        Map<String, String> modifierFirstChord = new HashMap<>();
+        List<String[]> singles = new ArrayList<>();
+        for (Map.Entry<String, String> entry : candidate.entrySet()) {
+            String actId = entry.getKey();
+            if (!ACTIONS_BY_ID.containsKey(actId)) {
+                continue;
+            }
+            String norm = normalizeChord(entry.getValue());
+            if (norm.isEmpty()) {
+                continue;
+            }
+            int plus = norm.indexOf('+');
+            if (plus > 0) {
+                String mod = norm.substring(0, plus);
+                if (!modifierFirstChord.containsKey(mod)) {
+                    modifierFirstChord.put(mod, actId);
+                }
+            } else {
+                singles.add(new String[]{actId, norm});
+            }
+        }
+        for (String[] s : singles) {
+            String actId = s[0];
+            String key = s[1];
+            ActionSpec spec = ACTIONS_BY_ID.get(actId);
+            if (spec != null && "hold".equals(spec.mode) && modifierFirstChord.containsKey(key)) {
+                ActionSpec chordSpec = ACTIONS_BY_ID.get(modifierFirstChord.get(key));
+                String chordName = chordSpec != null ? chordSpec.name : modifierFirstChord.get(key);
+                return "按键 " + key + " 已用于按住操作「" + spec.name
+                        + "」，不能同时作为组合键「" + chordName + "」的修饰键";
+            }
+        }
+        return null;
+    }
+
+    public static List<String> sanitizeIncompatibleBindings(Map<String, String> map) {
+        List<String> cleared = new ArrayList<>();
+        Map<String, List<String>> modifierChords = new HashMap<>();
+        Map<String, List<String>> holdSingles = new HashMap<>();
+
+        for (Map.Entry<String, String> entry : map.entrySet()) {
+            String actId = entry.getKey();
+            ActionSpec spec = ACTIONS_BY_ID.get(actId);
+            if (spec == null) {
+                continue;
+            }
+            String norm = normalizeChord(entry.getValue());
+            if (norm.isEmpty()) {
+                continue;
+            }
+            int plus = norm.indexOf('+');
+            if (plus > 0) {
+                String mod = norm.substring(0, plus);
+                List<String> list = modifierChords.get(mod);
+                if (list == null) {
+                    list = new ArrayList<>();
+                    modifierChords.put(mod, list);
+                }
+                list.add(actId);
+            } else if ("hold".equals(spec.mode)) {
+                List<String> list = holdSingles.get(norm);
+                if (list == null) {
+                    list = new ArrayList<>();
+                    holdSingles.put(norm, list);
+                }
+                list.add(actId);
+            }
+        }
+
+        for (Map.Entry<String, List<String>> entry : holdSingles.entrySet()) {
+            String btn = entry.getKey();
+            List<String> chordIds = modifierChords.get(btn);
+            if (chordIds == null || chordIds.isEmpty()) {
+                continue;
+            }
+            boolean allChordsDefault = true;
+            for (String cid : chordIds) {
+                ActionSpec cSpec = ACTIONS_BY_ID.get(cid);
+                String cur = normalizeChord(map.get(cid));
+                if (cSpec == null || !cur.equals(cSpec.defaultChord)) {
+                    allChordsDefault = false;
+                    break;
+                }
+            }
+            List<String> customHolds = new ArrayList<>();
+            for (String hid : entry.getValue()) {
+                ActionSpec hSpec = ACTIONS_BY_ID.get(hid);
+                String cur = normalizeChord(map.get(hid));
+                if (hSpec != null && !cur.equals(hSpec.defaultChord)) {
+                    customHolds.add(hid);
+                }
+            }
+            if (allChordsDefault && !customHolds.isEmpty()) {
+                for (String hid : customHolds) {
+                    map.put(hid, "");
+                    cleared.add(hid);
+                }
+            } else {
+                for (String cid : chordIds) {
+                    map.put(cid, "");
+                    cleared.add(cid);
+                }
+            }
+        }
+        return cleared;
+    }
+
     public synchronized void setAccessibilityRunning(boolean running) {
         this.accessibilityRunning = running;
+        if (!running) {
+            clearInputStateLocked();
+        }
     }
 
     public boolean isAccessibilityRunning() {
         return accessibilityRunning;
     }
 
-    public void setCurrentForegroundPackage(String pkg) {
-        this.currentForegroundPackage = pkg == null ? "" : pkg;
+    public synchronized void setCurrentForegroundPackage(String pkg) {
+        String next = pkg == null ? "" : pkg.trim();
+        boolean changed = !next.equals(this.currentForegroundPackage);
+        this.currentForegroundPackage = next;
+        if (changed && !isTargetWindowAllowedLocked()) {
+            clearInputStateLocked();
+            PetitPadAccessibilityService.cancelActiveGesturesIfRunning();
+        }
     }
 
     public String getCurrentForegroundPackage() {
         return currentForegroundPackage;
+    }
+
+    public synchronized boolean isTargetAnyWindow() {
+        return targetAnyWindow;
+    }
+
+    public synchronized String getTargetPackage() {
+        return targetPackage;
+    }
+
+    private boolean isTargetWindowAllowedLocked() {
+        String fg = currentForegroundPackage;
+        // 未知前景窗口采取保守策略：不派发手势
+        if (fg == null || fg.isEmpty()) {
+            return false;
+        }
+        if (appContext != null && appContext.getPackageName().equals(fg)) {
+            return false;
+        }
+        if (targetAnyWindow) {
+            return true;
+        }
+        return !targetPackage.isEmpty() && targetPackage.equals(fg);
+    }
+
+    public synchronized boolean isTargetWindowAllowed() {
+        return isTargetWindowAllowedLocked();
+    }
+
+    public synchronized boolean matchesActiveDevice(int eventDeviceId) {
+        if (eventDeviceId <= 0) {
+            return false;
+        }
+        DeviceInfo active = getActiveDevice();
+        if (active == null) {
+            scanDevices();
+            active = getActiveDevice();
+        }
+        return active != null && active.inputDeviceId == eventDeviceId;
+    }
+
+    public synchronized boolean canDispatchGestures() {
+        return accessibilityRunning
+                && enabled
+                && !captureActive
+                && isTargetWindowAllowedLocked()
+                && getActiveDevice() != null;
+    }
+
+    public synchronized void clearInputState() {
+        clearInputStateLocked();
+        PetitPadAccessibilityService.cancelActiveGesturesIfRunning();
+    }
+
+    private void clearInputStateLocked() {
+        pressedButtons.clear();
+        lx = 0f;
+        ly = 0f;
+        rx = 0f;
+        ry = 0f;
+        lt = 0f;
+        rt = 0f;
+        touchActive = false;
+        touchX = 0f;
+        touchY = 0f;
+        touchPointerId = -1;
+        tpPrevClick = false;
+        tpTouching = false;
+        tpTouchId = -1;
+        tpMaxTravel = 0f;
+        tpSwipeFired = false;
+        tpClickedDuringTouch = false;
+        resetResolverLocked();
     }
 
     public synchronized boolean isEnabled() {
@@ -498,9 +690,17 @@ public final class PadState {
     }
 
     public synchronized List<DeviceInfo> scanDevices() {
+        DeviceInfo prevActive = getActiveDevice();
+        String prevId = prevActive == null ? "" : prevActive.id;
+
         devices.clear();
         InputManager im = (InputManager) appContext.getSystemService(Context.INPUT_SERVICE);
         if (im == null) {
+            if (!prevId.isEmpty()) {
+                selectedDeviceId = "";
+                clearInputStateLocked();
+                PetitPadAccessibilityService.cancelActiveGesturesIfRunning();
+            }
             return new ArrayList<>(devices);
         }
         int[] ids = im.getInputDeviceIds();
@@ -534,6 +734,14 @@ public final class PadState {
             if (!found) {
                 selectedDeviceId = devices.get(0).id;
             }
+        } else {
+            selectedDeviceId = "";
+        }
+        DeviceInfo nextActive = getActiveDevice();
+        String nextId = nextActive == null ? "" : nextActive.id;
+        if (!prevId.equals(nextId)) {
+            clearInputStateLocked();
+            PetitPadAccessibilityService.cancelActiveGesturesIfRunning();
         }
         return new ArrayList<>(devices);
     }
@@ -753,8 +961,14 @@ public final class PadState {
             String actId = s[0], key = s[1];
             ActionSpec spec = ACTIONS_BY_ID.get(actId);
             if (modifiers.contains(key)) {
-                if (justReleased.contains(key) && !modifierUsed.contains(key)) {
-                    tapped.add(actId);
+                if ("hold".equals(spec.mode)) {
+                    if (pressed.contains(key) && !modifierUsed.contains(key)) {
+                        held.add(actId);
+                    }
+                } else {
+                    if (justReleased.contains(key) && !modifierUsed.contains(key)) {
+                        tapped.add(actId);
+                    }
                 }
                 continue;
             }
@@ -900,12 +1114,17 @@ public final class PadState {
             if ("/api/toggle".equals(path)) {
                 enabled = payload.has("enabled") ? payload.optBoolean("enabled", !enabled) : !enabled;
                 if (!enabled) {
-                    resetResolverLocked();
+                    clearInputStateLocked();
+                    PetitPadAccessibilityService.cancelActiveGesturesIfRunning();
                 }
                 return new JSONObject().put("enabled", enabled).toString();
             }
             if ("/api/config".equals(path)) {
                 applyConfigPatchLocked(payload);
+                if (!isTargetWindowAllowedLocked()) {
+                    clearInputStateLocked();
+                    PetitPadAccessibilityService.cancelActiveGesturesIfRunning();
+                }
                 saveToPrefsLocked();
                 return new JSONObject().put("config", configToJsonLocked()).toString();
             }
@@ -915,7 +1134,8 @@ public final class PadState {
                 for (DeviceInfo d : devices) {
                     if (d.id.equals(targetId)) {
                         selectedDeviceId = targetId;
-                        resetResolverLocked();
+                        clearInputStateLocked();
+                        PetitPadAccessibilityService.cancelActiveGesturesIfRunning();
                         ok = true;
                         break;
                     }
@@ -937,6 +1157,7 @@ public final class PadState {
                 return new JSONObject().put("ok", ok).toString();
             }
             if ("/api/bindings".equals(path)) {
+                Map<String, String> nextBindings = new LinkedHashMap<>(bindings);
                 JSONObject bPatch = payload.optJSONObject("bindings");
                 if (bPatch != null) {
                     Iterator<String> it = bPatch.keys();
@@ -947,15 +1168,24 @@ public final class PadState {
                         }
                         String norm = normalizeChord(bPatch.optString(actId, ""));
                         if (!norm.isEmpty()) {
-                            for (Map.Entry<String, String> entry : bindings.entrySet()) {
+                            for (Map.Entry<String, String> entry : nextBindings.entrySet()) {
                                 if (!entry.getKey().equals(actId) && norm.equals(entry.getValue())) {
                                     entry.setValue("");
                                 }
                             }
                         }
-                        bindings.put(actId, norm);
+                        nextBindings.put(actId, norm);
                     }
                 }
+                String validationError = validateBindings(nextBindings);
+                if (validationError != null) {
+                    JSONObject err = bindingsPayloadLocked();
+                    err.put("ok", false);
+                    err.put("error", validationError);
+                    return err.toString();
+                }
+                bindings.clear();
+                bindings.putAll(nextBindings);
                 JSONObject sPatch = payload.optJSONObject("touchpad_swipes");
                 if (sPatch != null) {
                     for (String dir : new String[]{"up", "down", "left", "right"}) {
@@ -990,6 +1220,9 @@ public final class PadState {
             if ("/api/capture".equals(path)) {
                 captureActive = payload.optBoolean("active", false);
                 if (captureActive) {
+                    clearInputStateLocked();
+                    PetitPadAccessibilityService.cancelActiveGesturesIfRunning();
+                } else {
                     resetResolverLocked();
                 }
                 return new JSONObject().put("capture_active", captureActive).toString();
@@ -1036,6 +1269,10 @@ public final class PadState {
         if (patch.has("target_any_window")) {
             targetAnyWindow = patch.optBoolean("target_any_window", targetAnyWindow);
         }
+        if (patch.has("target_package")) {
+            String pkg = patch.optString("target_package", "");
+            targetPackage = pkg == null ? "" : pkg.trim();
+        }
         if (patch.has("auto_alt_mouse_mode")) {
             autoAltMouseMode = patch.optBoolean("auto_alt_mouse_mode", autoAltMouseMode);
         }
@@ -1052,6 +1289,7 @@ public final class PadState {
         o.put("invert_y", invertY);
         o.put("nintendo_confirm_east", nintendoConfirmEast);
         o.put("target_any_window", targetAnyWindow);
+        o.put("target_package", targetPackage);
         o.put("auto_alt_mouse_mode", autoAltMouseMode);
         return o;
     }
@@ -1138,7 +1376,7 @@ public final class PadState {
             root.put("capture_active", captureActive);
             root.put("fps", 60);
             root.put("game_running", accessibilityRunning);
-            root.put("foreground", accessibilityRunning && !appContext.getPackageName().equals(currentForegroundPackage));
+            root.put("foreground", accessibilityRunning && isTargetWindowAllowedLocked());
             root.put("is_admin", true);
             root.put("game_elevated", false);
             root.put("uipi_blocked", false);

@@ -3,6 +3,8 @@ package com.petitpad.gamepad;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
 import android.graphics.Path;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -12,17 +14,99 @@ import android.view.accessibility.AccessibilityEvent;
 /**
  * PetitPad Android 免 Root 无障碍映射服务。
  *
- * - 当用户在《星布谷地》或其他游戏前台中操作实体手柄时，通过系统标准
- *   AccessibilityService.onKeyEvent + dispatchGesture 派发屏幕触控手势；
- * - 当 PetitPad 主界面在前台或正在录制按键时，不拦截事件，交由 MainActivity 实时展示与录制。
+ * - 当用户在已配置的目标窗口（或显式开启 target_any_window 时）前台中操作当前选中的实体手柄时，
+ *   通过系统标准 AccessibilityService.onKeyEvent + dispatchGesture 派发屏幕触控手势；
+ * - 按住类 (hold) 动作使用 StrokeDescription(willContinue=true) + continueStroke 维持持续按压，
+ *   松开时派发最终 willContinue=false 笔划抬手；失焦、暂停、录制、切设备或服务中断时取消所有按住会话；
+ * - 支持范围说明：AccessibilityService 仅接收硬件 KeyEvent；摇杆和触控板轴目前仅在 MainActivity
+ *   的 dispatchGenericMotionEvent 路径接收，切到游戏后是否能经平台支持路径接收需真机独立验证。
  */
 public final class PetitPadAccessibilityService extends AccessibilityService {
 
     private static volatile PetitPadAccessibilityService activeService;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private PadState padState;
+    private HoldGestureController holdController;
+
+    private final HoldGestureController.ActionLookup actionLookup = actionId -> {
+        if (padState == null) {
+            return null;
+        }
+        final PadState.ActionSpec spec = padState.getActionSpec(actionId);
+        if (spec == null) {
+            return null;
+        }
+        return new HoldGestureController.ActionCoords() {
+            @Override
+            public float getTouchX() {
+                return spec.touchX;
+            }
+
+            @Override
+            public float getTouchY() {
+                return spec.touchY;
+            }
+
+            @Override
+            public boolean isHold() {
+                return "hold".equals(spec.mode);
+            }
+        };
+    };
+
+    private final HoldGestureController.Dispatcher gestureDispatcher = new HoldGestureController.Dispatcher() {
+        @Override
+        public Object startHold(String actionId, float nx, float ny, long durationMs,
+                                Runnable onCompleted, Runnable onCancelled) {
+            if (padState == null || !padState.canDispatchGestures()) {
+                return null;
+            }
+            Path path = buildPointPath(nx, ny);
+            GestureDescription.StrokeDescription stroke =
+                    new GestureDescription.StrokeDescription(path, 0L, Math.max(20L, durationMs), true);
+            return dispatchStroke(stroke, onCompleted, onCancelled) ? stroke : null;
+        }
+
+        @Override
+        public Object continueHold(String actionId, Object prevStroke, float nx, float ny,
+                                   long durationMs, boolean willContinue,
+                                   Runnable onCompleted, Runnable onCancelled) {
+            if (!(prevStroke instanceof GestureDescription.StrokeDescription)) {
+                return null;
+            }
+            if (willContinue && (padState == null || !padState.canDispatchGestures())) {
+                return null;
+            }
+            Path path = buildPointPath(nx, ny);
+            GestureDescription.StrokeDescription next = ((GestureDescription.StrokeDescription) prevStroke)
+                    .continueStroke(path, 0L, Math.max(10L, durationMs), willContinue);
+            return dispatchStroke(next, onCompleted, onCancelled) ? next : null;
+        }
+
+        @Override
+        public boolean dispatchTap(String actionId, float nx, float ny, long durationMs) {
+            if (padState == null || !padState.canDispatchGestures()) {
+                return false;
+            }
+            return dispatchNormalizedTap(nx, ny, durationMs);
+        }
+    };
 
     public static PetitPadAccessibilityService getActiveService() {
         return activeService;
+    }
+
+    public static void cancelActiveGesturesIfRunning() {
+        PetitPadAccessibilityService svc = activeService;
+        if (svc != null) {
+            svc.cancelAllActiveGestures();
+        }
+    }
+
+    public void cancelAllActiveGestures() {
+        if (holdController != null) {
+            holdController.cancelAll();
+        }
     }
 
     @Override
@@ -30,11 +114,13 @@ public final class PetitPadAccessibilityService extends AccessibilityService {
         super.onServiceConnected();
         activeService = this;
         padState = PadState.getInstance(this);
+        holdController = new HoldGestureController(gestureDispatcher);
         padState.setAccessibilityRunning(true);
     }
 
     @Override
     public void onDestroy() {
+        cancelAllActiveGestures();
         if (padState != null) {
             padState.setAccessibilityRunning(false);
         }
@@ -57,7 +143,10 @@ public final class PetitPadAccessibilityService extends AccessibilityService {
 
     @Override
     public void onInterrupt() {
-        // 无需额外处理
+        cancelAllActiveGestures();
+        if (padState != null) {
+            padState.clearInputState();
+        }
     }
 
     @Override
@@ -68,6 +157,9 @@ public final class PetitPadAccessibilityService extends AccessibilityService {
         if (padState == null) {
             padState = PadState.getInstance(this);
         }
+        if (holdController == null) {
+            holdController = new HoldGestureController(gestureDispatcher);
+        }
         int sources = event.getSource();
         boolean fromGamepad = (sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
                 || (sources & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
@@ -76,10 +168,8 @@ public final class PetitPadAccessibilityService extends AccessibilityService {
             return false;
         }
 
-        // 在 PetitPad 自身窗口内或处于改键录制模式时，不拦截，让界面自由展示/录制
-        if (!padState.isEnabled()
-                || padState.isCaptureActive()
-                || getPackageName().equals(padState.getCurrentForegroundPackage())) {
+        // 统一检查：服务开关、非录制、目标窗口允许、且事件来自当前选中的物理手柄
+        if (!padState.canDispatchGestures() || !padState.matchesActiveDevice(event.getDeviceId())) {
             return false;
         }
 
@@ -99,13 +189,9 @@ public final class PetitPadAccessibilityService extends AccessibilityService {
 
         padState.setButtonPressed(btn, down);
         PadState.ActionFrame frame = padState.stepResolver();
+        holdController.syncHeldActions(frame.heldActions, actionLookup);
         for (String actionId : frame.tappedActions) {
-            triggerActionGesture(actionId);
-        }
-        if (down) {
-            for (String actionId : frame.heldActions) {
-                triggerActionGesture(actionId);
-            }
+            holdController.triggerTap(actionId, actionLookup);
         }
         return true;
     }
@@ -114,14 +200,16 @@ public final class PetitPadAccessibilityService extends AccessibilityService {
         if (padState == null || actionId == null || actionId.isEmpty()) {
             return;
         }
-        PadState.ActionSpec spec = padState.getActionSpec(actionId);
-        if (spec == null) {
+        if (!padState.canDispatchGestures()) {
             return;
         }
-        dispatchNormalizedTap(spec.touchX, spec.touchY, "hold".equals(spec.mode) ? 140L : 55L);
+        if (holdController == null) {
+            holdController = new HoldGestureController(gestureDispatcher);
+        }
+        holdController.triggerTap(actionId, actionLookup);
     }
 
-    public void dispatchNormalizedTap(float nx, float ny, long durationMs) {
+    private Path buildPointPath(float nx, float ny) {
         DisplayMetrics dm = new DisplayMetrics();
         WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         if (wm != null && wm.getDefaultDisplay() != null) {
@@ -131,15 +219,42 @@ public final class PetitPadAccessibilityService extends AccessibilityService {
         }
         float x = Math.max(8f, Math.min(dm.widthPixels - 8f, nx * dm.widthPixels));
         float y = Math.max(8f, Math.min(dm.heightPixels - 8f, ny * dm.heightPixels));
-
         Path path = new Path();
         path.moveTo(x, y);
-        GestureDescription.StrokeDescription stroke =
-                new GestureDescription.StrokeDescription(path, 0L, Math.max(30L, durationMs));
+        return path;
+    }
+
+    private boolean dispatchStroke(GestureDescription.StrokeDescription stroke,
+                                   Runnable onCompleted, Runnable onCancelled) {
         GestureDescription gesture = new GestureDescription.Builder()
                 .addStroke(stroke)
                 .build();
-        dispatchGesture(gesture, null, null);
+        GestureResultCallback callback = null;
+        if (onCompleted != null || onCancelled != null) {
+            callback = new GestureResultCallback() {
+                @Override
+                public void onCompleted(GestureDescription gestureDescription) {
+                    if (onCompleted != null) {
+                        onCompleted.run();
+                    }
+                }
+
+                @Override
+                public void onCancelled(GestureDescription gestureDescription) {
+                    if (onCancelled != null) {
+                        onCancelled.run();
+                    }
+                }
+            };
+        }
+        return dispatchGesture(gesture, callback, mainHandler);
+    }
+
+    public boolean dispatchNormalizedTap(float nx, float ny, long durationMs) {
+        Path path = buildPointPath(nx, ny);
+        GestureDescription.StrokeDescription stroke =
+                new GestureDescription.StrokeDescription(path, 0L, Math.max(30L, durationMs));
+        return dispatchStroke(stroke, null, null);
     }
 
     public static String mapKeyCodeToButton(int keyCode, PadState state) {

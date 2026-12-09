@@ -26,8 +26,11 @@ FILE_SHARE_READ = 0x01
 FILE_SHARE_WRITE = 0x02
 OPEN_EXISTING = 3
 FILE_FLAG_OVERLAPPED = 0x40000000
+ERROR_OPERATION_ABORTED = 995
 ERROR_IO_PENDING = 997
+ERROR_NOT_FOUND = 1168
 WAIT_OBJECT_0 = 0x00000000
+WAIT_TIMEOUT = 0x00000102
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 
@@ -39,6 +42,91 @@ class OVERLAPPED(ctypes.Structure):
         ("OffsetHigh", wintypes.DWORD),
         ("hEvent", wintypes.HANDLE),
     ]
+
+
+def _configure_kernel32(dll):
+    """按 Win32 ABI 显式声明句柄与指针参数签名，避免 64 位截断。"""
+    dll.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    dll.CreateFileW.restype = wintypes.HANDLE
+
+    dll.CreateEventW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.BOOL,
+        wintypes.BOOL,
+        wintypes.LPCWSTR,
+    ]
+    dll.CreateEventW.restype = wintypes.HANDLE
+
+    dll.ResetEvent.argtypes = [wintypes.HANDLE]
+    dll.ResetEvent.restype = wintypes.BOOL
+
+    dll.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(OVERLAPPED),
+    ]
+    dll.ReadFile.restype = wintypes.BOOL
+
+    dll.WriteFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(OVERLAPPED),
+    ]
+    dll.WriteFile.restype = wintypes.BOOL
+
+    dll.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    dll.WaitForSingleObject.restype = wintypes.DWORD
+
+    dll.GetOverlappedResult.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(OVERLAPPED),
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.BOOL,
+    ]
+    dll.GetOverlappedResult.restype = wintypes.BOOL
+
+    dll.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(OVERLAPPED)]
+    dll.CancelIoEx.restype = wintypes.BOOL
+
+    dll.CloseHandle.argtypes = [wintypes.HANDLE]
+    dll.CloseHandle.restype = wintypes.BOOL
+    return dll
+
+
+def _configure_hid(dll):
+    dll.HidD_GetFeature.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.ULONG]
+    dll.HidD_GetFeature.restype = wintypes.BOOL
+    return dll
+
+
+_KERNEL32 = None
+_HID = None
+
+
+def _get_kernel32():
+    global _KERNEL32
+    if _KERNEL32 is None and sys.platform == "win32":
+        _KERNEL32 = _configure_kernel32(ctypes.WinDLL("kernel32", use_last_error=True))
+    return _KERNEL32
+
+
+def _get_hid():
+    global _HID
+    if _HID is None and sys.platform == "win32":
+        _HID = _configure_hid(ctypes.WinDLL("hid", use_last_error=True))
+    return _HID
 
 
 # D-pad 4-bit hat switch -> 逻辑方向键
@@ -434,7 +522,17 @@ def parse_hid_report(vid: int, pid: int, data: bytes, *, name: str = "") -> tupl
 class NativeHidReader:
     """Windows 原生 HID 异步读取器，后台持续缓存最新帧，断连自动安全关闭。"""
 
-    def __init__(self, path: str, vid: int, pid: int, name: str) -> None:
+    def __init__(
+        self,
+        path: str,
+        vid: int,
+        pid: int,
+        name: str,
+        *,
+        kernel32=None,
+        hid=None,
+        get_last_error=None,
+    ) -> None:
         self.path = path
         self.vid = vid
         self.pid = pid
@@ -443,17 +541,45 @@ class NativeHidReader:
         self.battery: int | None = None
         self.connected = False
         self._lock = threading.Lock()
+        self._handle_lock = threading.Lock()
+        self._io_idle = threading.Condition(self._handle_lock)
+        self._active_ops = 0
+        self._closing = False
         self._reading = Reading(connected=False, name=name)
         self._stop = threading.Event()
         self._handle = None
         self._thread: threading.Thread | None = None
         self._pkt_counter = 0
+        self._kernel32 = kernel32
+        self._hid = hid
+        self._get_last_error = get_last_error or ctypes.get_last_error
+
+    def _k32(self):
+        return self._kernel32 if self._kernel32 is not None else _get_kernel32()
+
+    def _hid_dll(self):
+        return self._hid if self._hid is not None else _get_hid()
+
+    def _acquire_handle(self):
+        with self._handle_lock:
+            if self._closing or self._handle is None:
+                return None
+            self._active_ops += 1
+            return self._handle
+
+    def _release_handle(self) -> None:
+        with self._handle_lock:
+            if self._active_ops > 0:
+                self._active_ops -= 1
+            if self._active_ops == 0:
+                self._io_idle.notify_all()
 
     def start(self) -> bool:
-        if sys.platform != "win32" or not self.path:
+        if (sys.platform != "win32" and self._kernel32 is None) or not self.path:
             return False
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32 = self._k32()
+        if kernel32 is None:
+            return False
         handle = kernel32.CreateFileW(
             self.path,
             GENERIC_READ | GENERIC_WRITE,
@@ -463,7 +589,7 @@ class NativeHidReader:
             FILE_FLAG_OVERLAPPED,
             None,
         )
-        if handle in (None, INVALID_HANDLE_VALUE):
+        if handle in (None, 0, INVALID_HANDLE_VALUE):
             # 某些蓝牙设备只允许只读打开
             handle = kernel32.CreateFileW(
                 self.path,
@@ -474,9 +600,12 @@ class NativeHidReader:
                 FILE_FLAG_OVERLAPPED,
                 None,
             )
-        if handle in (None, INVALID_HANDLE_VALUE):
+        if handle in (None, 0, INVALID_HANDLE_VALUE):
             return False
-        self._handle = handle
+        with self._handle_lock:
+            self._handle = handle
+            self._closing = False
+        self._stop.clear()
         self.connected = True
         self._init_device(handle)
         self._thread = threading.Thread(
@@ -488,12 +617,12 @@ class NativeHidReader:
     def _init_device(self, handle) -> None:
         """按设备协议做轻量级标准初始化（无副作用）。"""
         try:
-            hid = ctypes.WinDLL("hid", use_last_error=True)
-            if self.vid == SONY_VID and self.pid in DUALSENSE_PIDS:
+            hid = self._hid_dll()
+            if self.vid == SONY_VID and self.pid in DUALSENSE_PIDS and hid is not None:
                 # 读一次 Feature Report 0x05 可触发蓝牙 DualSense 切到完整 0x31 报文
                 buf = ctypes.create_string_buffer(41)
                 buf[0] = b"\x05"
-                hid.HidD_GetFeature(wintypes.HANDLE(handle), buf, len(buf))
+                hid.HidD_GetFeature(handle, buf, len(buf))
             elif self.vid == NINTENDO_VID and self.pid in SWITCH_PRO_PIDS:
                 # USB Switch Pro 握手并切到标准 0x30 报文，蓝牙忽略写失败即可
                 self._write_raw(handle, bytes([0x80, 0x02]))
@@ -516,26 +645,42 @@ class NativeHidReader:
 
     def _write_raw(self, handle, payload: bytes) -> bool:
         try:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32 = self._k32()
+            if kernel32 is None or handle in (None, 0, INVALID_HANDLE_VALUE):
+                return False
             event = kernel32.CreateEventW(None, True, False, None)
             if not event:
                 return False
             try:
+                buf = ctypes.create_string_buffer(payload, len(payload))
                 ov = OVERLAPPED(hEvent=event)
                 written = wintypes.DWORD(0)
                 ok = kernel32.WriteFile(
-                    wintypes.HANDLE(handle), payload, len(payload),
-                    ctypes.byref(written), ctypes.byref(ov),
+                    handle,
+                    buf,
+                    len(payload),
+                    ctypes.byref(written),
+                    ctypes.byref(ov),
                 )
-                if not ok and ctypes.get_last_error() == ERROR_IO_PENDING:
-                    if kernel32.WaitForSingleObject(event, 80) == WAIT_OBJECT_0:
-                        kernel32.GetOverlappedResult(
-                            wintypes.HANDLE(handle), ctypes.byref(ov), ctypes.byref(written), False
+                if not ok:
+                    if self._get_last_error() != ERROR_IO_PENDING:
+                        return False
+                    wait = kernel32.WaitForSingleObject(event, 80)
+                    if wait == WAIT_OBJECT_0:
+                        return bool(
+                            kernel32.GetOverlappedResult(
+                                handle, ctypes.byref(ov), ctypes.byref(written), False
+                            )
                         )
-                        return True
-                    kernel32.CancelIoEx(wintypes.HANDLE(handle), ctypes.byref(ov))
-                    return False
-                return bool(ok)
+                    # 超时后取消并等待异步 I/O 终态，确保内核不再访问 OVERLAPPED / 缓冲区 / 事件
+                    kernel32.CancelIoEx(handle, ctypes.byref(ov))
+                    completed = bool(
+                        kernel32.GetOverlappedResult(
+                            handle, ctypes.byref(ov), ctypes.byref(written), True
+                        )
+                    )
+                    return completed
+                return True
             finally:
                 kernel32.CloseHandle(event)
         except OSError:
@@ -543,7 +688,7 @@ class NativeHidReader:
 
     def rumble(self, strength: float = 0.45, duration: float = 0.22) -> bool:
         """向 DualSense USB 发送一次轻柔震动脉冲。"""
-        if not self.connected or self._handle is None:
+        if not self.connected:
             return False
         if self.vid == SONY_VID and self.pid in DUALSENSE_PIDS:
             level = max(0, min(255, int(strength * 180)))
@@ -552,54 +697,179 @@ class NativeHidReader:
             pkt[1] = 0x03  # enable compatible rumble motors
             pkt[3] = level
             pkt[4] = level
-            ok = self._write_raw(self._handle, bytes(pkt))
+            handle = self._acquire_handle()
+            if handle is None:
+                return False
+            try:
+                ok = self._write_raw(handle, bytes(pkt))
+            finally:
+                self._release_handle()
             if ok:
                 def _stop_motor() -> None:
                     time.sleep(max(0.05, min(0.8, duration)))
-                    if self._handle is not None:
+                    stop_handle = self._acquire_handle()
+                    if stop_handle is None:
+                        return
+                    try:
                         off = bytearray(48)
                         off[0] = 0x02
                         off[1] = 0x03
-                        self._write_raw(self._handle, bytes(off))
+                        self._write_raw(stop_handle, bytes(off))
+                    finally:
+                        self._release_handle()
 
                 threading.Thread(target=_stop_motor, daemon=True).start()
             return ok
         return False
 
+    def feedback(
+        self,
+        rumble: float = 0.0,
+        *,
+        trigger_strength: float = 0.0,
+        trigger_frequency: int = 40,
+        trigger: str = "both",
+        duration: float = 0.22,
+        trigger_ramp: bool = False,
+        high: float | None = None,
+        low: float | None = None,
+        auto_off: bool = True,
+    ) -> bool:
+        """发送一次 DualSense 触觉反馈（手柄震动 + 自适应扳机震动）。
+
+        USB 走 output report 0x02；蓝牙走 0x31 + CRC32。duration 后自动发关闭包，
+        避免扳机震动/马达持续运行。仅 DualSense 有效，其它手柄返回 False。
+        high/low 可分别控制高频/低频马达，用来做下沉感与步伐感；
+        trigger_ramp 让扳机强度随行程线性递增（捕捉昆虫）。
+        """
+        from .haptics import build_bt_report, build_usb_report
+
+        if not self.connected:
+            return False
+        if self.vid != SONY_VID or self.pid not in DUALSENSE_PIDS:
+            return False
+        high = rumble if high is None else high
+        low = rumble if low is None else low
+        if high <= 0.0 and low <= 0.0 and trigger_strength <= 0.0:
+            return False
+
+        handle = self._acquire_handle()
+        if handle is None:
+            return False
+        try:
+            usb = build_usb_report(
+                rumble,
+                trigger_strength=trigger_strength,
+                trigger_frequency=trigger_frequency,
+                trigger=trigger,
+                trigger_ramp=trigger_ramp,
+                high=high,
+                low=low,
+            )
+            payload = self._to_output_bytes(usb)
+            ok = self._write_raw(handle, payload)
+        finally:
+            self._release_handle()
+
+        if ok and auto_off and (high > 0.0 or low > 0.0 or trigger_strength > 0.0):
+            def _stop() -> None:
+                time.sleep(max(0.02, min(1.0, duration)))
+                stop_handle = self._acquire_handle()
+                if stop_handle is None:
+                    return
+                try:
+                    off = build_usb_report(0.0, trigger_strength=0.0)
+                    self._write_raw(stop_handle, self._to_output_bytes(off))
+                finally:
+                    self._release_handle()
+
+            threading.Thread(target=_stop, daemon=True).start()
+        return ok
+
+    def clear_feedback(self) -> bool:
+        """立即关闭 DualSense 马达与自适应扳机效果。"""
+        from .haptics import build_usb_report
+
+        if not self.connected or self.vid != SONY_VID or self.pid not in DUALSENSE_PIDS:
+            return False
+        handle = self._acquire_handle()
+        if handle is None:
+            return False
+        try:
+            off = build_usb_report(0.0, trigger_strength=0.0)
+            return self._write_raw(handle, self._to_output_bytes(off))
+        finally:
+            self._release_handle()
+
+    def _to_output_bytes(self, usb_report: bytes) -> bytes:
+        """按传输方式把 48 字节 USB 报告转成实际写入的字节。"""
+        from .haptics import build_bt_report
+
+        if self.transport == "hid-bt":
+            return build_bt_report(usb_report[1:48])
+        return usb_report
+
     def _loop(self) -> None:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = self._k32()
+        if kernel32 is None:
+            self.connected = False
+            return
         event = kernel32.CreateEventW(None, True, False, None)
         if not event:
             self.connected = False
             return
         buf = ctypes.create_string_buffer(128)
         try:
-            while not self._stop.is_set() and self._handle is not None:
-                kernel32.ResetEvent(event)
-                ov = OVERLAPPED(hEvent=event)
-                read_bytes = wintypes.DWORD(0)
-                ok = kernel32.ReadFile(
-                    wintypes.HANDLE(self._handle), buf, len(buf),
-                    ctypes.byref(read_bytes), ctypes.byref(ov),
-                )
-                if not ok:
-                    err = ctypes.get_last_error()
-                    if err == ERROR_IO_PENDING:
-                        wait = kernel32.WaitForSingleObject(event, 120)
-                        if wait != WAIT_OBJECT_0:
-                            kernel32.CancelIoEx(wintypes.HANDLE(self._handle), ctypes.byref(ov))
-                            continue
-                        if not kernel32.GetOverlappedResult(
-                            wintypes.HANDLE(self._handle), ctypes.byref(ov), ctypes.byref(read_bytes), False
-                        ):
+            while not self._stop.is_set():
+                handle = self._acquire_handle()
+                if handle is None:
+                    break
+                try:
+                    kernel32.ResetEvent(event)
+                    ov = OVERLAPPED(hEvent=event)
+                    read_bytes = wintypes.DWORD(0)
+                    ok = kernel32.ReadFile(
+                        handle,
+                        buf,
+                        len(buf),
+                        ctypes.byref(read_bytes),
+                        ctypes.byref(ov),
+                    )
+                    if not ok:
+                        err = self._get_last_error()
+                        if err == ERROR_IO_PENDING:
+                            wait = kernel32.WaitForSingleObject(event, 120)
+                            if wait == WAIT_OBJECT_0:
+                                if not kernel32.GetOverlappedResult(
+                                    handle, ctypes.byref(ov), ctypes.byref(read_bytes), False
+                                ):
+                                    self.connected = False
+                                    break
+                            else:
+                                # 超时或取消：先 CancelIoEx，再阻塞等待 I/O 终态，避免提前复用/释放资源
+                                kernel32.CancelIoEx(handle, ctypes.byref(ov))
+                                completed = bool(
+                                    kernel32.GetOverlappedResult(
+                                        handle, ctypes.byref(ov), ctypes.byref(read_bytes), True
+                                    )
+                                )
+                                if not completed:
+                                    cancel_err = self._get_last_error()
+                                    if self._stop.is_set():
+                                        break
+                                    if cancel_err == ERROR_OPERATION_ABORTED:
+                                        continue
+                                    self.connected = False
+                                    break
+                        else:
                             self.connected = False
                             break
-                    else:
-                        self.connected = False
-                        break
-                if read_bytes.value <= 0:
-                    continue
-                raw = buf.raw[: read_bytes.value]
+                    if read_bytes.value <= 0:
+                        continue
+                    raw = buf.raw[: read_bytes.value]
+                finally:
+                    self._release_handle()
+
                 parsed = parse_hid_report(self.vid, self.pid, raw, name=self.name)
                 if parsed is not None:
                     reading, battery = parsed
@@ -622,11 +892,32 @@ class NativeHidReader:
 
     def close(self) -> None:
         self._stop.set()
-        handle = self._handle
-        self._handle = None
-        self.connected = False
-        if handle is not None and sys.platform == "win32":
+        with self._handle_lock:
+            self._closing = True
+            self.connected = False
+            handle = self._handle
+            thread = self._thread
+        kernel32 = self._k32()
+        if handle is not None and kernel32 is not None:
             try:
-                ctypes.WinDLL("kernel32").CloseHandle(wintypes.HANDLE(handle))
+                kernel32.CancelIoEx(handle, None)
+            except OSError:
+                pass
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=2.0)
+        handle_to_close = None
+        with self._handle_lock:
+            deadline = time.monotonic() + 2.0
+            while self._active_ops > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._io_idle.wait(timeout=remaining)
+            if self._active_ops == 0 and self._handle is not None:
+                handle_to_close = self._handle
+                self._handle = None
+        if handle_to_close is not None and kernel32 is not None:
+            try:
+                kernel32.CloseHandle(handle_to_close)
             except OSError:
                 pass

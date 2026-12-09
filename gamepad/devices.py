@@ -247,6 +247,14 @@ def _read_hid_meta(path: str) -> dict | None:
         if hid.HidD_GetManufacturerString(wintypes.HANDLE(handle), mbuf, ctypes.sizeof(mbuf)):
             manufacturer = mbuf.value.strip("\x00 ").strip()
 
+        sbuf = ctypes.create_unicode_buffer(256)
+        serial = ""
+        if hasattr(hid, "HidD_GetSerialNumberString"):
+            hid.HidD_GetSerialNumberString.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.ULONG]
+            hid.HidD_GetSerialNumberString.restype = wintypes.BOOL
+            if hid.HidD_GetSerialNumberString(wintypes.HANDLE(handle), sbuf, ctypes.sizeof(sbuf)):
+                serial = sbuf.value.strip("\x00 ").strip()
+
         usage_page = 0
         usage = 0
         input_len = 0
@@ -271,6 +279,7 @@ def _read_hid_meta(path: str) -> dict | None:
             "pid": int(attrs.ProductID),
             "product": full_name or manufacturer,
             "manufacturer": manufacturer,
+            "serial": serial,
             "usage_page": usage_page,
             "usage": usage,
             "input_len": input_len,
@@ -499,6 +508,22 @@ def pair_slots(slots: list[int], pads: list[dict]) -> dict[int, dict]:
     return pairs
 
 
+def _hid_physical_key(pad: dict) -> str | None:
+    """提取能唯一标识同一物理 HID 设备的键；无可靠标识时返回 None，避免误去重。"""
+    vid = int(pad.get("vid", 0) or 0)
+    pid = int(pad.get("pid", 0) or 0)
+    serial = str(pad.get("serial", "") or "").strip().lower()
+    if serial:
+        return f"serial:{vid:04X}:{pid:04X}:{serial}"
+    instance_id = str(pad.get("instance_id", "") or "").strip().lower()
+    if instance_id:
+        return f"inst:{instance_id}"
+    path = str(pad.get("path", "") or "").strip().lower()
+    if path:
+        return f"path:{path}"
+    return None
+
+
 def discover(
     backend: XInputBackend | None = None,
     *,
@@ -510,7 +535,7 @@ def discover(
     slots = [index for index in range(MAX_CONTROLLERS) if backend.state(index) is not None]
     pads = list_hid_pads() if hid_pads is None else list(hid_pads)
     devices: list[Device] = []
-    used_hid_keys: set[tuple[int, int]] = set()
+    used_physical_keys: set[str] = set()
 
     if slots:
         # XInput 槽位只优先匹配非原生 HID 设备，或与槽位对齐的设备
@@ -523,6 +548,7 @@ def discover(
             pid = int(info.get("pid", 0) or 0)
             product = str(info.get("product", "") or "")
             path = str(info.get("path", "") or "")
+            serial = str(info.get("serial", "") or "")
             kind, name, vendor, domestic = classify_detail(vid, pid, product)
             battery = backend.battery(index) if hasattr(backend, "battery") else None
             devices.append(
@@ -536,25 +562,30 @@ def discover(
                     pid=pid,
                     transport="xinput",
                     path=path,
+                    serial=serial,
                     battery=battery,
                     native_hid=False,
                 )
             )
-            if vid:
-                used_hid_keys.add((vid, pid))
+            phys_key = _hid_physical_key(info)
+            if phys_key:
+                used_physical_keys.add(phys_key)
 
     if include_native_hid:
         native_idx = 0
-        seen_vid_pid: set[tuple[int, int]] = set()
+        seen_physical_keys: set[str] = set()
         for pad in pads:
             vid = int(pad.get("vid", 0) or 0)
             pid = int(pad.get("pid", 0) or 0)
             path = str(pad.get("path", "") or "")
+            serial = str(pad.get("serial", "") or "")
             if not supports_native_hid(vid, pid):
                 continue
-            if (vid, pid) in used_hid_keys or (vid, pid) in seen_vid_pid:
-                continue
-            seen_vid_pid.add((vid, pid))
+            phys_key = _hid_physical_key(pad)
+            if phys_key is not None:
+                if phys_key in used_physical_keys or phys_key in seen_physical_keys:
+                    continue
+                seen_physical_keys.add(phys_key)
             kind, name, vendor, domestic = classify_detail(vid, pid, str(pad.get("product", "") or ""))
             devices.append(
                 Device(
@@ -567,6 +598,7 @@ def discover(
                     pid=pid,
                     transport="hid",
                     path=path,
+                    serial=serial,
                     native_hid=True,
                 )
             )
@@ -582,76 +614,141 @@ class GamepadManager:
         self.xinput = xinput or XInputBackend()
         self.winmm = winmm or WinMMBackend()
         self._hid_readers: dict[str, NativeHidReader] = {}
+        self._lock = threading.RLock()
 
     def scan(self) -> list[Device]:
-        pads = list_hid_pads()
-        devices = discover(self.xinput, hid_pads=pads)
-        active_paths: set[str] = set()
+        with self._lock:
+            pads = list_hid_pads()
+            devices = discover(self.xinput, hid_pads=pads)
+            active_paths: set[str] = set()
 
-        for dev in devices:
-            if dev.native_hid and dev.path:
-                active_paths.add(dev.path)
-                reader = self._hid_readers.get(dev.path)
-                if reader is None or not reader.connected:
+            for dev in devices:
+                if dev.native_hid and dev.path:
+                    active_paths.add(dev.path)
+                    reader = self._hid_readers.get(dev.path)
+                    if reader is None or not reader.connected:
+                        if reader is not None:
+                            reader.close()
+                            self._hid_readers.pop(dev.path, None)
+                        reader = NativeHidReader(dev.path, dev.vid, dev.pid, dev.name)
+                        if reader.start():
+                            self._hid_readers[dev.path] = reader
+                        else:
+                            reader = None
                     if reader is not None:
-                        reader.close()
-                    reader = NativeHidReader(dev.path, dev.vid, dev.pid, dev.name)
-                    if reader.start():
-                        self._hid_readers[dev.path] = reader
+                        dev.connected = reader.connected
+                        dev.transport = reader.transport
+                        dev.battery = reader.battery
                     else:
-                        reader = None
-                if reader is not None:
-                    dev.transport = reader.transport
-                    dev.battery = reader.battery
+                        dev.connected = False
 
-        for stale in list(self._hid_readers):
-            if stale not in active_paths:
-                self._hid_readers.pop(stale).close()
+            for stale in list(self._hid_readers):
+                if stale not in active_paths:
+                    self._hid_readers.pop(stale).close()
 
-        # 若 XInput 与原生 HID 均无设备，尝试 WinMM 兼容通道，并尽量用 HID 产品名识别国产手柄
-        if not devices and self.winmm.available:
-            for slot in range(MAX_CONTROLLERS):
-                if self.winmm.probe(slot) is not None:
-                    info = pads[slot] if slot < len(pads) else (pads[0] if pads else {})
-                    vid = int(info.get("vid", 0) or 0)
-                    pid = int(info.get("pid", 0) or 0)
-                    product = str(info.get("product", "") or "")
-                    kind, name, vendor, domestic = classify_detail(vid, pid, product)
-                    devices.append(
-                        Device(
-                            index=slot,
-                            kind=kind,
-                            name=name if (vid or product) else f"DirectInput 手柄 #{slot + 1}",
-                            vendor=vendor,
-                            domestic=domestic,
-                            vid=vid,
-                            pid=pid,
-                            transport="winmm",
+            # 若 XInput 与原生 HID 均无设备，尝试 WinMM 兼容通道，并尽量用 HID 产品名识别国产手柄
+            if not devices and self.winmm.available:
+                for slot in range(MAX_CONTROLLERS):
+                    if self.winmm.probe(slot) is not None:
+                        info = pads[slot] if slot < len(pads) else (pads[0] if pads else {})
+                        vid = int(info.get("vid", 0) or 0)
+                        pid = int(info.get("pid", 0) or 0)
+                        product = str(info.get("product", "") or "")
+                        kind, name, vendor, domestic = classify_detail(vid, pid, product)
+                        devices.append(
+                            Device(
+                                index=slot,
+                                kind=kind,
+                                name=name if (vid or product) else f"DirectInput 手柄 #{slot + 1}",
+                                vendor=vendor,
+                                domestic=domestic,
+                                vid=vid,
+                                pid=pid,
+                                transport="winmm",
+                            )
                         )
-                    )
-        return devices
+            return devices
 
     def read(self, device: Device) -> Reading:
-        if device.native_hid and device.path in self._hid_readers:
-            reader = self._hid_readers[device.path]
-            device.transport = reader.transport
-            device.battery = reader.battery
-            return reader.read()
-        if device.transport == "winmm":
-            return self.winmm.read(device.index, device=device)
-        device.battery = self.xinput.battery(device.index)
-        return self.xinput.read(device.index, device=device)
+        with self._lock:
+            if device.native_hid:
+                reader = self._hid_readers.get(device.path) if device.path else None
+                if reader is None or not reader.connected:
+                    device.connected = False
+                    return Reading(connected=False, name=device.name, kind=device.kind)
+                device.connected = True
+                device.transport = reader.transport
+                device.battery = reader.battery
+                return reader.read()
+            if device.transport == "winmm":
+                return self.winmm.read(device.index, device=device)
+            device.battery = self.xinput.battery(device.index)
+            return self.xinput.read(device.index, device=device)
 
     def rumble(self, device: Device | None, strength: float = 0.45, duration: float = 0.22) -> bool:
-        if device is None:
+        with self._lock:
+            if device is None:
+                return False
+            if device.native_hid:
+                reader = self._hid_readers.get(device.path) if device.path else None
+                if reader is None or not reader.connected:
+                    return False
+                return reader.rumble(strength, duration)
+            if device.transport == "xinput":
+                return self.xinput.rumble(device.index, strength, duration)
             return False
-        if device.native_hid and device.path in self._hid_readers:
-            return self._hid_readers[device.path].rumble(strength, duration)
-        if device.transport == "xinput":
-            return self.xinput.rumble(device.index, strength, duration)
-        return False
+
+    def feedback(
+        self,
+        device: "Device | None",
+        rumble: float = 0.0,
+        *,
+        trigger_strength: float = 0.0,
+        trigger_frequency: int = 40,
+        trigger: str = "both",
+        duration: float = 0.22,
+        trigger_ramp: bool = False,
+        high: float | None = None,
+        low: float | None = None,
+        auto_off: bool = True,
+    ) -> bool:
+        """DualSense 触觉反馈；非原生 HID 手柄回退到 XInput 马达震动。"""
+        with self._lock:
+            if device is None:
+                return False
+            if device.native_hid:
+                reader = self._hid_readers.get(device.path) if device.path else None
+                if reader is None or not reader.connected:
+                    return False
+                return reader.feedback(
+                    rumble,
+                    trigger_strength=trigger_strength,
+                    trigger_frequency=trigger_frequency,
+                    trigger=trigger,
+                    duration=duration,
+                    trigger_ramp=trigger_ramp,
+                    high=high,
+                    low=low,
+                    auto_off=auto_off,
+                )
+            if device.transport == "xinput" and trigger_strength <= 0.0:
+                return self.xinput.rumble(device.index, rumble, duration)
+            return False
+
+    def clear_feedback(self, device: "Device | None") -> bool:
+        """立即关闭手柄震动与扳机效果（工具松开、离开游戏等场景）。"""
+        with self._lock:
+            if device is None:
+                return False
+            if device.native_hid:
+                reader = self._hid_readers.get(device.path) if device.path else None
+                return reader.clear_feedback() if reader is not None else False
+            if device.transport == "xinput":
+                return self.xinput.rumble(device.index, 0.0, 0.02)
+            return False
 
     def close(self) -> None:
-        for reader in self._hid_readers.values():
-            reader.close()
-        self._hid_readers.clear()
+        with self._lock:
+            for reader in self._hid_readers.values():
+                reader.close()
+            self._hid_readers.clear()

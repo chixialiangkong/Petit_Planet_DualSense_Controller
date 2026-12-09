@@ -426,6 +426,12 @@
     border-radius:10px;background:var(--mist);font-size:12px;font-weight:500;color:var(--ink);cursor:pointer;
   }
   .check-row input{width:16px;height:16px;accent-color:var(--charcoal);cursor:pointer}
+  .hap-event-row{
+    display:grid;grid-template-columns:1fr 16px 88px;align-items:center;gap:8px;
+    padding:7px 9px;border-radius:10px;background:var(--mist);font-size:12px;color:var(--ink);
+  }
+  .hap-event-row input[type="checkbox"]{width:16px;height:16px;accent-color:var(--charcoal);cursor:pointer}
+  .hap-event-row input[type="range"]{width:88px;height:4px;accent-color:var(--charcoal);cursor:pointer}
 
   .dev-item{
     display:flex;align-items:center;gap:10px;width:100%;padding:9px 10px;border-radius:12px;
@@ -851,6 +857,25 @@
             <input type="checkbox" id="cfgAnyWin">
           </label>
         </section>
+
+        <section class="insp-section" id="wheelSection">
+          <div class="sec-head">
+            <span>滚轮诊断</span>
+            <span id="wheelState">待测试</span>
+          </div>
+          <p style="font-size:12px;color:var(--ink-3);margin:0 0 10px">
+            RB + 十字键↑/← 向上滚，↓/→ 向下滚；背包/做饭网格光标改用 Back(Share) + 十字键。
+            若手柄组合键无效，先用下面的按钮确认系统层面是否能收到滚轮事件。
+          </p>
+          <div class="inline-telemetry" style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:10px">
+            <span>上滚 <b id="wheelUpCount">0</b></span>
+            <span>下滚 <b id="wheelDownCount">0</b></span>
+          </div>
+          <div class="reset-row">
+            <button type="button" class="btn-ghost" id="wheelTestUp">测试上滚 ×3</button>
+            <button type="button" class="btn-ghost" id="wheelTestDown">测试下滚 ×3</button>
+          </div>
+        </section>
       </div>
 
       <!-- 页签 3：设备列表与游戏控制诊断 -->
@@ -892,14 +917,15 @@ const SWITCH_BODY = "M380 96 C334 96 292 102 256 116 C220 130 194 160 184 204 C1
 
 const DEFAULT_ACTIONS = [
   {id:"use_tool", name:"使用手持工具", group:"core", key_label:"鼠标左键", mode:"hold", default_chord:"r2"},
-  {id:"sprint", name:"冲刺 / 取消冲刺", group:"core", key_label:"鼠标右键", mode:"tap", default_chord:"r1"},
+  {id:"sprint", name:"冲刺 / 取消冲刺", group:"core", key_label:"鼠标右键", mode:"tap", default_chord:"l1"},
   {id:"interact", name:"交互 / 拾取", group:"core", key_label:"F", mode:"hold", default_chord:"south"},
-  {id:"vault", name:"翻越", group:"core", key_label:"Space", mode:"hold", default_chord:"north"},
+  {id:"confirm_click", name:"确认点击", group:"core", key_label:"鼠标左键", mode:"tap", default_chord:"south"},
+  {id:"vault", name:"翻越 / 跳跃", group:"core", key_label:"Space", mode:"hold", default_chord:"south"},
   {id:"close_ui", name:"关闭当前界面", group:"core", key_label:"Esc", mode:"tap", default_chord:"east"},
   {id:"slow_walk", name:"慢走", group:"core", key_label:"LeftCtrl", mode:"hold", default_chord:"l3"},
   {id:"meal", name:"便携餐食", group:"core", key_label:"Z", mode:"tap", default_chord:"dpad_down"},
   {id:"show_mouse", name:"显示鼠标", group:"core", key_label:"Alt", mode:"hold", default_chord:"r3"},
-  {id:"stow_tool", name:"快速收起工具", group:"core", key_label:"R", mode:"tap", default_chord:"l1"},
+  {id:"stow_tool", name:"快速收起工具", group:"core", key_label:"R", mode:"tap", default_chord:"back"},
   {id:"tool_wheel", name:"工具环", group:"menu", key_label:"Tab", mode:"hold", default_chord:"l2"},
   {id:"bag", name:"背包", group:"menu", key_label:"E", mode:"tap", default_chord:"west"},
   {id:"phone", name:"手机", group:"menu", key_label:"Esc", mode:"tap", default_chord:"start"},
@@ -910,7 +936,13 @@ const DEFAULT_ACTIONS = [
   {id:"guidebook", name:"生活指南", group:"menu", key_label:"G", mode:"tap", default_chord:"l1+dpad_down"},
   {id:"lomi_trace", name:"络米足迹", group:"menu", key_label:"L", mode:"tap", default_chord:"l1+dpad_left"},
   {id:"memo", name:"备忘录", group:"menu", key_label:"J", mode:"tap", default_chord:"l1+dpad_right"},
-  {id:"chat", name:"聊天打字", group:"menu", key_label:"Enter", mode:"tap", default_chord:"l1+north"}
+  {id:"chat", name:"聊天打字", group:"menu", key_label:"Enter", mode:"tap", default_chord:"l1+north"},
+  {id:"nav_up", name:"光标上", group:"nav", key_label:"↑", mode:"hold", default_chord:"back+dpad_up"},
+  {id:"nav_down", name:"光标下", group:"nav", key_label:"↓", mode:"hold", default_chord:"back+dpad_down"},
+  {id:"nav_left", name:"光标左", group:"nav", key_label:"←", mode:"hold", default_chord:"back+dpad_left"},
+  {id:"nav_right", name:"光标右", group:"nav", key_label:"→", mode:"hold", default_chord:"back+dpad_right"},
+  {id:"wheel_up", name:"滚轮上", group:"core", key_label:"滚轮↑", mode:"hold", default_chord:"r1+dpad_up|r1+dpad_left"},
+  {id:"wheel_down", name:"滚轮下", group:"core", key_label:"滚轮↓", mode:"hold", default_chord:"r1+dpad_down|r1+dpad_right"}
 ];
 
 const MODELS = {
@@ -1304,11 +1336,15 @@ function renderKeyBadge(btn, isMod){
 
 function renderChordHtml(chord){
   if(!chord) return `<span class="k empty">未绑定</span>`;
-  const parts = chord.split("+").filter(Boolean);
-  if(parts.length === 2){
-    return `${renderKeyBadge(parts[0], true)}<span class="cap-plus">+</span>${renderKeyBadge(parts[1], false)}`;
-  }
-  return renderKeyBadge(parts[0], false);
+  // '|' 分隔一个动作的多个等价组合键，逐个渲染后用 / 连接
+  const aliases = chord.split("|").filter(Boolean);
+  return aliases.map(alias=>{
+    const parts = alias.split("+").filter(Boolean);
+    if(parts.length === 2){
+      return `${renderKeyBadge(parts[0], true)}<span class="cap-plus">+</span>${renderKeyBadge(parts[1], false)}`;
+    }
+    return renderKeyBadge(parts[0], false);
+  }).join(`<span class="cap-plus"> / </span>`);
 }
 
 function drawPad(kind, animate){
@@ -1571,15 +1607,28 @@ async function saveCapture(){
   if(!capture.actionId || capture.draft === null) return;
   const actId = capture.actionId;
   const newChord = capture.draft;
-  // 本地立即同步 + 解决冲突
-  if(newChord){
-    for(const k of Object.keys(bindings)){
-      if(k !== actId && bindings[k] === newChord) bindings[k] = "";
-    }
-  }
-  bindings[actId] = newChord;
+  const prevBindings = {...bindings};
+  const confEl = document.getElementById("captureConflict");
   const res = await postJson("/api/bindings", {bindings: {[actId]: newChord}});
-  if(res && res.bindings) bindings = res.bindings;
+  if(res && res.ok === false){
+    bindings = res.bindings || prevBindings;
+    if(confEl){
+      confEl.textContent = res.error || "该组合键与当前按键冲突，无法保存。";
+      confEl.hidden = false;
+    }
+    renderActionLists();
+    return;
+  }
+  if(res && res.bindings){
+    bindings = res.bindings;
+  } else {
+    if(newChord){
+      for(const k of Object.keys(bindings)){
+        if(k !== actId && bindings[k] === newChord) bindings[k] = "";
+      }
+    }
+    bindings[actId] = newChord;
+  }
   stopCapture();
   document.getElementById("livePillText").textContent = `已保存「${actionName(actId)}」键位`;
 }
@@ -1753,6 +1802,8 @@ function setTag(mode){
 function applyState(state){
   if(!state) return;
   lastState = state;
+  const wu = document.getElementById("wheelUpCount"); if(wu) wu.textContent = String(state.wheel_up_sent ?? 0);
+  const wd = document.getElementById("wheelDownCount"); if(wd) wd.textContent = String(state.wheel_down_sent ?? 0);
   const device = state.device;
   const devices = state.devices || (device ? [device] : []);
   reading = state.reading || reading;
@@ -1814,7 +1865,6 @@ function applyState(state){
   const cardCopy = document.getElementById("cardCopy");
   const quickText = document.getElementById("quickActionText");
   const quickHint = document.getElementById("quickActionHint");
-
   const uipiBlocked = !!state.uipi_blocked;
   const needAndroidA11y = !!(window.AndroidPad && state.android_a11y === false);
   statusCard.classList.toggle("warn-card", uipiBlocked || needAndroidA11y);
@@ -1963,7 +2013,9 @@ async function postJson(url, body){
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify(body || {})
     });
-    if(res.ok) return await res.json();
+    const data = await res.json().catch(() => null);
+    if(res.ok) return data;
+    if(data && typeof data === "object") return {ok: false, ...data};
   }catch(err){}
   return null;
 }
@@ -2126,6 +2178,23 @@ function bindConfigInputs(){
   document.getElementById("cfgAnyWin").onchange = e => push({target_any_window: e.target.checked});
 }
 bindConfigInputs();
+
+/* ---------- 滚轮诊断 ---------- */
+function bindWheelTestInputs(){
+  const wheelTest = async (direction, btn) => {
+    btn.disabled = true;
+    try{
+      const res = await postJson("/api/wheel/test", {direction, count:3});
+      const label = document.getElementById("wheelState");
+      if(label) label.textContent = res && res.ok ? "已发送 ✓ 看游戏是否滚动" : "发送失败";
+    }finally{ btn.disabled = false; }
+  };
+  const wu = document.getElementById("wheelTestUp");
+  if(wu) wu.onclick = () => wheelTest(1, wu);
+  const wd = document.getElementById("wheelTestDown");
+  if(wd) wd.onclick = () => wheelTest(-1, wd);
+}
+bindWheelTestInputs();
 
 /* ---------- 启动初始化 ---------- */
 const params = new URLSearchParams(location.search);

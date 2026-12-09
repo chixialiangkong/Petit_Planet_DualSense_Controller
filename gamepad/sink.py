@@ -47,7 +47,12 @@ VK = {
     "TAB": 0x09, "E": 0x45, "L": 0x4C, "X": 0x58,
     "C": 0x43, "M": 0x4D, "J": 0x4A, "Q": 0x51,
     "ENTER": 0x0D, "G": 0x47,
+    # 方向键（UI 光标导航），需配合 KEYEVENTF_EXTENDEDKEY 才是方向键而非小键盘数字。
+    "UP": 0x26, "DOWN": 0x28, "LEFT": 0x25, "RIGHT": 0x27,
 }
+
+# output -> 方向键虚拟键码；供菜单光标一格格导航使用
+NAV_VK = {"NAV_UP": "UP", "NAV_DOWN": "DOWN", "NAV_LEFT": "LEFT", "NAV_RIGHT": "RIGHT"}
 
 # 旧版兼容映射
 ACTION_KEYS = {
@@ -62,6 +67,16 @@ ACTION_KEYS = {
 MOVE_THRESHOLD = 0.24
 LOOK_SPEED = 1500.0
 TAP_HOLD_SECONDS = 0.048
+# 滚轮按住时的重复间隔：聊天列表 / 种地工具栏连续滚动，又不至于 120Hz 每帧一格。
+WHEEL_REPEAT_SECONDS = 0.09
+# 方向键光标导航：推一下发一次，按住每 150ms 重复一次（类似键盘长按连发）。
+NAV_REPEAT_SECONDS = 0.15
+# 方向键按下保持时长：Unity InputSystem 轮询式采样，必须跨帧保持才捕获得到
+# （同帧 keydown+keyup 会在一次 Update 内被合并，游戏读不到）。
+NAV_HOLD_SECONDS = 0.08
+# 方向键虚拟键码集合：发送时必须带 KEYEVENTF_EXTENDEDKEY，
+# 否则系统当成小键盘 8/4/6/2，游戏 UI 不认作光标导航。
+ARROW_VKS = frozenset({VK["UP"], VK["DOWN"], VK["LEFT"], VK["RIGHT"]})
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -270,6 +285,13 @@ class InputSink:
         self._right_pulse_until = 0.0
         self._carry_x = 0.0
         self._carry_y = 0.0
+        self._wheel_next_at = 0.0  # 滚轮 hold 重复节流的下一次可发送时刻
+        self._nav_next_at: dict[str, float] = {}  # 各方向键下一次可发送时刻（推一下立即发，按住重复）
+        self._nav_was_down: set[str] = set()      # 上一帧按住的方向键，用于检测「推一下」边沿
+        # 滚轮发送计数：界面可实时看到事件是否真的送达系统，区分「没触发」与「游戏不响应」。
+        self.wheel_up_sent = 0
+        self.wheel_down_sent = 0
+        self.last_wheel_at = 0.0
         self.active = False
         self.last_send_ok = True
         self.last_error = 0
@@ -290,6 +312,10 @@ class InputSink:
     def _key(self, vk: int, down: bool) -> None:
         scan = int(USER32.MapVirtualKeyW(vk, 0)) if USER32 else 0
         flags = KEYEVENTF_SCANCODE | (0 if down else KEYEVENTF_KEYUP)
+        # 方向键带扩展键标志，且 wVk 必须给虚拟键码（不能为 0），
+        # 否则 Unity InputSystem 读不到 / 当成小键盘数字。
+        if vk in ARROW_VKS:
+            flags |= KEYEVENTF_EXTENDEDKEY
         item = INPUT(type=INPUT_KEYBOARD)
         item.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
         self._send(item)
@@ -311,6 +337,70 @@ class InputSink:
         item = INPUT(type=INPUT_MOUSE)
         item.mi = MOUSEINPUT(dx=dx, dy=dy, mouseData=0, dwFlags=MOUSEEVENTF_MOVE, time=0, dwExtraInfo=0)
         self._send(item)
+
+    def _wheel(self, direction: int) -> bool:
+        """发送一格鼠标滚轮（direction>0 向上，<0 向下）。
+
+        mouseData 用 WHEEL_DELTA 的正负补码表示滚动方向与格数；不触碰键盘、
+        不做全局光标隐藏，只是一次标准 SendInput 滚轮事件。
+        """
+        delta = WHEEL_DELTA if direction > 0 else -WHEEL_DELTA
+        item = INPUT(type=INPUT_MOUSE)
+        item.mi = MOUSEINPUT(
+            dx=0, dy=0,
+            mouseData=delta & 0xFFFFFFFF,
+            dwFlags=MOUSEEVENTF_WHEEL,
+            time=0, dwExtraInfo=0,
+        )
+        ok = self._send(item)
+        if ok:
+            if direction > 0:
+                self.wheel_up_sent += 1
+            else:
+                self.wheel_down_sent += 1
+            self.last_wheel_at = time.monotonic()
+        return ok
+
+    def wheel_test(self, direction: int = 1, count: int = 3) -> bool:
+        """界面「滚轮测试」：绕过前台判断连发数格，用于确认注入链路本身是否可用。
+
+        只用于诊断；不影响正常节流状态。返回是否每一格都发送成功。
+        """
+        ok = True
+        steps = max(1, min(10, int(count)))
+        for i in range(steps):
+            if not self._wheel(direction):
+                ok = False
+            if i + 1 < steps:
+                time.sleep(0.04)
+        return ok
+
+    def wheel_stats(self) -> dict:
+        return {
+            "wheel_up_sent": self.wheel_up_sent,
+            "wheel_down_sent": self.wheel_down_sent,
+            "last_wheel_at": self.last_wheel_at,
+        }
+
+    def _nav_tap(self, vk: int) -> bool:
+        """发送一次方向键点按（keydown + keyup），带虚拟键码与扩展键标志。
+
+        方向键（↑↓←→）是键盘扩展键，必须置 KEYEVENTF_EXTENDEDKEY，
+        否则系统会当成小键盘 8/4/6/2；wVk 必须给虚拟键码（不能为 0），
+        否则 Unity InputSystem 读不到。实际导航走 _key_pulse_until 跨帧保持，
+        此方法保留供直接点按调用与底层事件测试。
+        """
+        if USER32 is None:
+            return False
+        scan = int(USER32.MapVirtualKeyW(vk, 0))
+        flags = KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY
+        down = INPUT(type=INPUT_KEYBOARD)
+        down.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
+        up = INPUT(type=INPUT_KEYBOARD)
+        up.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+        ok1 = self._send(down)
+        ok2 = self._send(up)
+        return ok1 and ok2
 
     def _sync_keys(self, wanted: set[int]) -> None:
         for vk in wanted - self._keys:
@@ -350,6 +440,12 @@ class InputSink:
             spec = ACTIONS_BY_ID.get(act_id)
             if spec is None:
                 continue
+            if spec.output in ("WHEEL_UP", "WHEEL_DOWN"):
+                # 点按也按节流发送一格，避免同一组合键的多个别名在同帧重复滚动。
+                if ts >= self._wheel_next_at:
+                    if self._wheel(1 if spec.output == "WHEEL_UP" else -1) is not False:
+                        self._wheel_next_at = ts + WHEEL_REPEAT_SECONDS
+                continue
             if spec.output == "mouse_left":
                 self._left_pulse_until = max(self._left_pulse_until, ts + TAP_HOLD_SECONDS)
             elif spec.output == "mouse_right":
@@ -376,9 +472,29 @@ class InputSink:
         wanted_left = ts < self._left_pulse_until
         wanted_right = ts < self._right_pulse_until
 
+        nav_down_now: set[str] = set()
         for act_id in held_actions:
             spec = ACTIONS_BY_ID.get(act_id)
             if spec is None:
+                continue
+            if spec.output in ("WHEEL_UP", "WHEEL_DOWN"):
+                # 按住 R1+十字键持续滚动；节流到每 90ms 一格，SendInput 失败不推进时间戳，下一帧重试。
+                if ts >= self._wheel_next_at:
+                    if self._wheel(1 if spec.output == "WHEEL_UP" else -1) is not False:
+                        self._wheel_next_at = ts + WHEEL_REPEAT_SECONDS
+                continue
+            if spec.output in NAV_VK:
+                # 菜单光标：推一下立即发一次，按住每 150ms 重复一次。
+                # 关键：用跨帧脉冲保持 80ms（而非同帧 down+up），Unity InputSystem
+                # 轮询式采样才能捕获到按下事件；并复用 _key 走 wVk + 扩展键标志。
+                nav_down_now.add(spec.output)
+                is_new = spec.output not in self._nav_was_down
+                if is_new or ts >= self._nav_next_at.get(spec.output, 0.0):
+                    nav_vk = VK[NAV_VK[spec.output]]
+                    self._key_pulse_until[nav_vk] = max(
+                        self._key_pulse_until.get(nav_vk, 0.0), ts + NAV_HOLD_SECONDS
+                    )
+                    self._nav_next_at[spec.output] = ts + NAV_REPEAT_SECONDS
                 continue
             if spec.output == "mouse_left":
                 wanted_left = True
@@ -386,6 +502,12 @@ class InputSink:
                 wanted_right = True
             elif spec.output in VK:
                 wanted.add(VK[spec.output])
+
+        # 方向键松开后清掉节流状态，保证下次「推一下」立即响应
+        for nav_id in list(self._nav_next_at):
+            if nav_id not in nav_down_now:
+                self._nav_next_at.pop(nav_id, None)
+        self._nav_was_down = nav_down_now
 
         if hold_alt_override:
             wanted.add(VK["LALT"])
@@ -468,6 +590,9 @@ class InputSink:
             self._middle = False
         self._carry_x = 0.0
         self._carry_y = 0.0
+        self._wheel_next_at = 0.0  # 暂停 / 失焦后解除节流，恢复时第一帧即可滚动
+        self._nav_next_at.clear()
+        self._nav_was_down.clear()
         self.active = False
 
     def pulse(self, vk: int, seconds: float = 0.06) -> None:

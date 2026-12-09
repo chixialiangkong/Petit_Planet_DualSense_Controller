@@ -102,6 +102,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     protected void onResume() {
         super.onResume();
         padState.setCurrentForegroundPackage(getPackageName());
+        padState.clearInputState();
         padState.scanDevices();
         if (inputManager != null) {
             inputManager.registerInputDeviceListener(this, uiHandler);
@@ -117,6 +118,9 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         uiHandler.removeCallbacks(pushStateLoop);
         if (inputManager != null) {
             inputManager.unregisterInputDeviceListener(this);
+        }
+        if (padState != null) {
+            padState.clearInputState();
         }
         super.onPause();
     }
@@ -156,7 +160,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         boolean fromGamepad = (sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
                 || (sources & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
                 || (sources & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD;
-        if (fromGamepad) {
+        if (fromGamepad && padState.matchesActiveDevice(event.getDeviceId())) {
             String btn = PetitPadAccessibilityService.mapKeyCodeToButton(event.getKeyCode(), padState);
             if (btn != null) {
                 boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
@@ -179,9 +183,12 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     public boolean dispatchGenericMotionEvent(MotionEvent event) {
         int sources = event.getSource();
         InputDevice dev = event.getDevice();
+        if (dev == null || !padState.matchesActiveDevice(event.getDeviceId())) {
+            return super.dispatchGenericMotionEvent(event);
+        }
 
         // DualSense 触控板事件（Android 12+ 暴露为 SOURCE_TOUCHPAD）
-        if ((sources & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD && dev != null) {
+        if ((sources & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD) {
             handleGamepadTouchpad(event, dev);
             pushStateToWeb();
             return true;
@@ -241,7 +248,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         if (!padState.isCaptureActive()) {
             PadState.TouchpadEvent tp = padState.stepTouchpad();
             PetitPadAccessibilityService svc = PetitPadAccessibilityService.getActiveService();
-            if (svc != null && !tp.swipe.isEmpty()) {
+            if (svc != null && !tp.swipe.isEmpty() && padState.canDispatchGestures()) {
                 svc.triggerActionGesture(padState.getSwipeAction(tp.swipe));
             }
         }
