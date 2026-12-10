@@ -84,6 +84,11 @@ ACTION_KEYS = {
 MOVE_THRESHOLD = 0.24
 LOOK_SPEED = 1500.0
 TAP_HOLD_SECONDS = 0.048
+# 切换式 click 队列上限与连点最小释放间隔：120Hz 下两对 click 只隔 1 帧
+# （约 8.3ms），60fps 游戏按渲染帧采样会把 up→down 看成一帧内的同一次按下，
+# 连点次数丢失。留约 1.5 帧间隔让每次点击都跨越一个渲染帧。
+CLICK_QUEUE_LIMIT = 8
+CLICK_GAP_SECONDS = 0.025
 # 滚轮按住时的重复间隔：聊天列表 / 种地工具栏连续滚动，又不至于 120Hz 每帧一格。
 WHEEL_REPEAT_SECONDS = 0.09
 # 方向键虚拟键码集合：_key 发送时带 KEYEVENTF_EXTENDEDKEY 的通用防护，
@@ -488,6 +493,25 @@ def game_status() -> dict:
     }
 
 
+def foreground_game_client() -> tuple[int, int, int, int] | None:
+    """Return the physical screen bounds of the foreground game's client area."""
+    if USER32 is None:
+        return None
+    hwnd = USER32.GetForegroundWindow()
+    rect, origin = wintypes.RECT(), wintypes.POINT()
+    if not hwnd or _window_process_exe(hwnd) not in GAME_EXE_NAMES:
+        return None
+    if not USER32.GetClientRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+        return None
+    if not USER32.ClientToScreen(wintypes.HWND(hwnd), ctypes.byref(origin)):
+        return None
+    if USER32.GetForegroundWindow() != hwnd or rect.right <= 0 or rect.bottom <= 0:
+        return None
+    x, y, width, height = virtual_desktop()
+    bounds = (origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom)
+    return bounds if x <= bounds[0] < bounds[2] <= x+width and y <= bounds[1] < bounds[3] <= y+height else None
+
+
 class InputSink:
     """维护按下状态与非阻塞点按脉冲队列，失焦或退出时保证全部释放。"""
 
@@ -499,6 +523,13 @@ class InputSink:
         self._key_pulse_until: dict[int, float] = {}
         self._left_pulse_until = 0.0
         self._right_pulse_until = 0.0
+        # 切换式点击（冲刺开/关）的待发队列：每次 tap 累加一个完整 click，
+        # 由 _sync_mouse_clicks 逐帧发出独立的 down→up，防止连点被合并成长按。
+        self._left_clicks_pending = 0
+        self._right_clicks_pending = 0
+        # 上一次 click 松开时刻：连点之间强制最小释放间隔，见 _sync_mouse_clicks。
+        self._left_click_released_at = 0.0
+        self._right_click_released_at = 0.0
         self._carry_x = 0.0
         self._carry_y = 0.0
         self._dither_phase = 0.0  # P2 量化抖动的确定性低差异相位
@@ -593,6 +624,63 @@ class InputSink:
         item = INPUT(type=INPUT_MOUSE)
         item.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=flags, time=0, dwExtraInfo=0)
         return self._send(item)
+
+    def _queue_mouse_click(self, which: str) -> None:
+        """登记一次完整独立的鼠标 click（专供切换式动作：冲刺开/关）。
+
+        普通 tap 用 max(pulse_until, ts+HOLD) 延长按下时间，适用于「点一下产生
+        一次效果」的动作。但切换式动作（右键冲刺：点一下开、再点一下关）依赖
+        click 的**次数**：旧实现用 max() 合并脉冲，若两次点按间隔小于 48ms，就
+        被并成一次长按，游戏只看到「开」、丢掉「关」，卡在持续冲刺且方向锁定。
+
+        修复：把每次 tap 累加为待发送 click 数（_right_clicks_pending）。同步
+        阶段用状态机逐个发出完整 down→up：正在按时到点就 up 并递减队列，队列
+        非空则下一帧再 down。这样 N 次点按 = N 对完整 click，次数与真实一致。
+        队列带上限（CLICK_QUEUE_LIMIT），防止异常高频触发造成无界堆积。
+        """
+        if which == "right":
+            self._right_clicks_pending = min(self._right_clicks_pending + 1, CLICK_QUEUE_LIMIT)
+        else:
+            self._left_clicks_pending = min(self._left_clicks_pending + 1, CLICK_QUEUE_LIMIT)
+
+    def _sync_mouse_clicks(self, which: str, ts: float, held_down: bool) -> None:
+        """消费切换式 click 队列：保证每次点击都有独立的 down 与 up。
+
+        held_down 表示该鼠标键同时被某个 hold 动作按住（如鼠标左键的「使用工具」），
+        此时不发送 click 脉冲并**丢弃积压**：hold 的持续按住优先，积压的切换点击
+        在按住状态下发出只会与 hold 打架（等效一次无效点击），保留反而会在松手
+        后突然补发。
+        """
+        attr = "_right" if which == "right" else "_left"
+        qattr = "_right_clicks_pending" if which == "right" else "_left_clicks_pending"
+        until_attr = "_right_pulse_until" if which == "right" else "_left_pulse_until"
+        released_attr = "_right_click_released_at" if which == "right" else "_left_click_released_at"
+        is_down = getattr(self, attr)
+
+        if held_down:
+            # hold 动作（如「使用工具」按住左键）优先：持续按住，丢弃积压 click。
+            setattr(self, qattr, 0)
+            setattr(self, until_attr, 0.0)
+            if not is_down and self._mouse_button(which, True):
+                setattr(self, attr, True)
+            return
+
+        pending = getattr(self, qattr)
+        if is_down:
+            # 正在按下：脉冲到期就松开，完成这一 click。
+            if ts >= getattr(self, until_attr):
+                if self._mouse_button(which, False):
+                    setattr(self, attr, False)
+                    setattr(self, released_attr, ts)
+        elif pending > 0:
+            # 空闲且有待发 click：距上一次松开至少间隔 CLICK_GAP_SECONDS 才再按下。
+            # 60fps 游戏按渲染帧采样，上一对的 up 与这一对的 down 若挤在同一帧内
+            # 会被合并成「没有松开」，连点次数就丢了。
+            if ts - getattr(self, released_attr) >= CLICK_GAP_SECONDS:
+                if self._mouse_button(which, True):
+                    setattr(self, attr, True)
+                    setattr(self, until_attr, ts + TAP_HOLD_SECONDS)
+                    setattr(self, qattr, pending - 1)
 
     def _move(self, dx: int, dy: int) -> bool:
         """相对位移：仅用于行走态右摇杆转视角 / 触控板手势。
@@ -703,16 +791,20 @@ class InputSink:
                         self._wheel_next_at = ts + WHEEL_REPEAT_SECONDS
                 continue
             if spec.output == "mouse_left":
-                self._left_pulse_until = max(self._left_pulse_until, ts + TAP_HOLD_SECONDS)
+                self._queue_mouse_click("left")
             elif spec.output == "mouse_right":
-                self._right_pulse_until = max(self._right_pulse_until, ts + TAP_HOLD_SECONDS)
+                # 冲刺是切换式（点一下开、再点一下关）：每次按下 LB 都必须产生
+                # 一个完整独立的右键 click（down→up），绝不能用 max() 把两次
+                # 点击合并成一次长按——否则「取消冲刺」那次点击会丢失，游戏
+                # 卡在持续冲刺、方向被锁定。
+                self._queue_mouse_click("right")
             elif spec.output in VK:
                 self._key_pulse_until[VK[spec.output]] = ts + TAP_HOLD_SECONDS
 
         if touch_left_tap:
-            self._left_pulse_until = max(self._left_pulse_until, ts + TAP_HOLD_SECONDS)
+            self._queue_mouse_click("left")
         if touch_right_tap:
-            self._right_pulse_until = max(self._right_pulse_until, ts + TAP_HOLD_SECONDS)
+            self._queue_mouse_click("right")
 
         # 2) 汇总本帧需要按住的所有键盘键
         wanted: set[int] = set()
@@ -725,9 +817,8 @@ class InputSink:
         if move_x > MOVE_THRESHOLD:
             wanted.add(VK["D"])
 
-        wanted_left = ts < self._left_pulse_until
-        wanted_right = ts < self._right_pulse_until
-
+        held_left = False
+        held_right = False
         for act_id in held_actions:
             spec = ACTIONS_BY_ID.get(act_id)
             if spec is None:
@@ -739,9 +830,9 @@ class InputSink:
                         self._wheel_next_at = ts + WHEEL_REPEAT_SECONDS
                 continue
             if spec.output == "mouse_left":
-                wanted_left = True
+                held_left = True
             elif spec.output == "mouse_right":
-                wanted_right = True
+                held_right = True
             elif spec.output in VK:
                 wanted.add(VK[spec.output])
 
@@ -759,12 +850,10 @@ class InputSink:
 
         self._sync_keys(wanted)
 
-        # 3) 鼠标左右键同步
-        # 鼠标键同样只有发送成功才提交内部状态（H3）：失败保留旧状态供下一帧重试。
-        if wanted_left != self._left and self._mouse_button("left", wanted_left):
-            self._left = wanted_left
-        if wanted_right != self._right and self._mouse_button("right", wanted_right):
-            self._right = wanted_right
+        # 3) 鼠标左右键同步：hold 持续按住 + 切换式 click 队列统一由状态机处理。
+        # 每次 tap 生成一对独立的 down→up，连点次数与真实点按一致（冲刺开关不丢帧）。
+        self._sync_mouse_clicks("left", ts, held_left)
+        self._sync_mouse_clicks("right", ts, held_right)
 
         # 4) 右摇杆 / 触控板鼠标：右摇杆转视角（相对位移，LOOK_SPEED × look_sensitivity），
         # 触控板鼠标事件在鼠标模式下叠加到同一相对位移上。
@@ -838,6 +927,10 @@ class InputSink:
         self._key_pulse_until.clear()
         self._left_pulse_until = 0.0
         self._right_pulse_until = 0.0
+        self._left_clicks_pending = 0
+        self._right_clicks_pending = 0
+        self._left_click_released_at = 0.0
+        self._right_click_released_at = 0.0
         if self._left and self._mouse_button("left", False):
             self._left = False
         if self._right and self._mouse_button("right", False):

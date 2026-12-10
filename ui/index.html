@@ -767,6 +767,10 @@
             <span id="vendor">Sony</span>
           </div>
           <div class="action-list" id="coreActions"></div>
+          <div class="reset-row">
+            <span style="font-size:12px;color:var(--ink-3)">改键保存到本机；组合键按住修饰键再按第二键录制</span>
+            <button type="button" class="btn-ghost" id="resetBindings">恢复默认</button>
+          </div>
         </section>
 
         <section class="insp-section">
@@ -802,7 +806,6 @@
           </div>
           <div class="reset-row">
             <span style="font-size:12px;color:var(--ink-3)">按下触控板切鼠标模式（DualSense 自动显现光标 · 左/右轻点即左/右键）</span>
-            <button type="button" class="btn-ghost" id="resetBindings">恢复默认</button>
           </div>
         </section>
       </div>
@@ -878,6 +881,17 @@
             <span class="tune-head"><span>扳机触发阈值</span><code id="cfgTrigVal">35%</code></span>
             <input type="range" id="cfgTrig" min="0.10" max="0.80" step="0.05" value="0.35">
           </label>
+          <label class="tune-row">
+            <span class="tune-head"><span>扳机松开阈值（迟滞窗口）</span><code id="cfgTrigRelVal">20%</code></span>
+            <input type="range" id="cfgTrigRel" min="0.05" max="0.70" step="0.05" value="0.20">
+          </label>
+          <label class="tune-row">
+            <span class="tune-head"><span>扳机最小保持时间</span><code id="cfgTrigHoldVal">0.08s</code></span>
+            <input type="range" id="cfgTrigHold" min="0" max="0.50" step="0.02" value="0.08">
+          </label>
+          <p style="font-size:11px;color:var(--ink-3);margin:-4px 0 10px">
+            线性扳机半按抖动会让工具环反复开关：升到「触发阈值」才算按下，跌到更低的「松开阈值」才算松开，中间留迟滞窗口；「最小保持时间」过滤瞬时尖峰。松开阈值始终自动低于触发阈值至少 10%。这三项改后自动保存到 <code>config.json</code>。
+          </p>
           <label class="check-row">
             <span>反转右摇杆 Y 轴</span>
             <input type="checkbox" id="cfgInvertY">
@@ -892,6 +906,23 @@
           </label>
           <p style="font-size:12px;color:var(--ink-3);margin:-2px 0 10px">
             ⚠️ 触控板「鼠标模式」下会<b>全程按住 Alt</b>，与软件全局热键冲突：如微信截图 <code>Alt+A</code>，走路按 A / 交互 A 都会误触发截图，<code>Alt+W</code> 等也可能触发其它软件功能。建议把微信截图键改成不含 A 的组合，或关闭本开关改用 <code>RS/R3</code> 临时显现光标；再按一次触控板切回手势模式即释放 Alt。
+          </p>
+          <label class="check-row">
+            <span>手持工具时按 A 不触发鼠标左键（修复拿工具无法跳跃 · 默认开启）</span>
+            <input type="checkbox" id="cfgSuppressClick" checked>
+          </label>
+          <p style="font-size:12px;color:var(--ink-3);margin:-2px 0 10px">
+            游戏里鼠标左键 = 使用工具。拿着鱼竿/锄头按 <code>A</code> 想跳跃、翻越、交互时，A 键叠加的「确认点击」会被误判成使用工具，导致跳不起来。开启后：手持工具时按 A 只发 <code>F</code> + <code>空格</code>，工具使用仍走 <code>RT</code>。捕虫网/赶海钳本来就允许拿着跳，不受影响。关掉可恢复旧行为（拿工具时按 A 也会抛竿）。
+          </p>
+          <label class="check-row">
+            <span>对话和背包导航（Windows）</span>
+            <input type="checkbox" id="cfgMenuNavigation">
+          </label>
+          <p style="font-size:12px;color:var(--ink-3);margin:-2px 0 10px">
+            识别到游戏选项或物品网格时，用十字键移动，按确认点击键选择。
+          </p>
+          <p id="cfgMenuNavHint" style="font-size:12px;color:#b45309;margin:-6px 0 10px;display:none">
+            ⚠️ 当前构建未包含截屏识别模块，此开关暂不生效。
           </p>
           <label class="check-row">
             <span>任意窗口测试模式（不限游戏前台）</span>
@@ -938,6 +969,10 @@
             <div class="proto-row"><span>游戏窗口 (PetitPlanet.exe)</span><code id="diagGame">未检测到</code></div>
             <div class="proto-row"><span>手柄数据帧</span><code id="diagFrames">等待设备</code></div>
             <div class="proto-row"><span>HID 报告模式</span><code id="diagReportMode">—</code></div>
+            <div class="proto-row"><span>HID 读帧尝试 / 超时</span><code id="diagHidRead">—</code></div>
+            <div class="proto-row"><span>HID 未解析报文</span><code id="diagHidUnsupported">—</code></div>
+            <div class="proto-row"><span>Switch 握手写入结果</span><code id="diagHidHandshake">—</code></div>
+            <div class="proto-row"><span>打开的 HID 接口</span><code id="diagHidUsage">—</code></div>
             <div class="proto-row"><span>PetitPad 运行权限</span><code id="diagAdmin">普通权限</code></div>
             <div class="proto-row"><span>输入送达状态 (UIPI)</span><code id="diagSend">就绪</code></div>
             <div class="proto-row"><span>构建版本</span><code id="diagBuild">—</code></div>
@@ -966,7 +1001,7 @@
             </div>
             <div class="keymap-group">
               <h5>肩键 · 扳机</h5>
-              <div class="km-row"><span class="km-key">LB / L1</span><span class="km-desc"><b>冲刺</b>（右键）<em> · 按住作组合前缀</em></span></div>
+              <div class="km-row"><span class="km-key">LB / L1</span><span class="km-desc"><b>冲刺开/关</b>（右键点击，再点一次取消）<em> · 按住作组合前缀</em></span></div>
               <div class="km-row"><span class="km-key">RB / R1</span><span class="km-desc"><b>星海 F3</b>（短按） / <b>慢走 Ctrl</b>（长按）<em> · 按住 + 十字键 = 滚轮</em></span></div>
               <div class="km-row"><span class="km-key">LT / L2</span><span class="km-desc"><b>工具环 Tab</b>（按住）</span></div>
               <div class="km-row"><span class="km-key">RT / R2</span><span class="km-desc"><b>使用工具 = 鼠标左键</b>（按住）</span></div>
@@ -1414,10 +1449,13 @@ let lastState = null;
 let lastConnectedId = "";
 let config = {
   deadzone_left: 0.18, deadzone_right: 0.12, sprint_threshold: 0.88,
-  trigger_threshold: 0.35, look_sensitivity: 1.0,
+  trigger_threshold: 0.35, trigger_release: 0.20, trigger_min_hold: 0.08, look_sensitivity: 1.0,
   touchpad_sensitivity: 1.0,
-  invert_y: false, nintendo_confirm_east: false, target_any_window: false, auto_alt_mouse_mode: true
+  invert_y: false, nintendo_confirm_east: false, target_any_window: false, auto_alt_mouse_mode: true,
+  suppress_click_while_tool: true, menu_navigation: false
 };
+// 截屏识别模块是否随包提供：由后端 menu_nav_available 下发，空壳构建为 false。
+let menuNavAvailable = true;
 
 // 按键录制器状态
 const capture = {
@@ -1528,16 +1566,24 @@ function actionName(id){
   return a ? a.name : "未绑定";
 }
 
+function sharersOf(actionId, chord){
+  if(!chord) return [];
+  return actionsCatalog.filter(a => a.id !== actionId && bindings[a.id] === chord).map(a => a.name);
+}
+
 function renderActionLists(){
   const makeRow = spec => {
     const chord = bindings[spec.id] || "";
     const modeTxt = spec.mode === "hold" ? "按住" : spec.mode === "long" ? "长按" : "点按";
     const isEditing = capture.actionId === spec.id;
     const isHit = activeActions.has(spec.id);
+    const sharers = sharersOf(spec.id, chord);
+    const shareTxt = sharers.length
+      ? `<span style="color:var(--accent,#c0392b);font-size:10px">与 ${sharers.join("、")} 共用</span>` : "";
     return `<button type="button" class="action-row${isEditing ? " editing" : ""}${isHit ? " live-hit" : ""}" data-action-id="${spec.id}">
       <span class="action-meta">
         <strong>${spec.name}</strong>
-        <span>${spec.key_label} · ${modeTxt}</span>
+        <span>${spec.key_label} · ${modeTxt}${sharers.length ? " · " : ""}${shareTxt}</span>
       </span>
       <span class="chord-caps">${renderChordHtml(chord)}</span>
     </button>`;
@@ -1739,9 +1785,11 @@ function updateCaptureUI(){
   saveBtn.disabled = false;
 
   if(capture.draft){
-    const clash = actionsCatalog.find(a => a.id !== capture.actionId && bindings[a.id] === capture.draft);
-    if(clash){
-      confEl.textContent = `提示：当前该按键已分配给「${clash.name}」，保存后将自动替换。`;
+    // 自由叠加（搭积木）：同键的其他功能不会被替换，保存后一起触发。
+    const sharers = actionsCatalog.filter(a => a.id !== capture.actionId && bindings[a.id] === capture.draft);
+    if(sharers.length){
+      const names = sharers.map(a => a.name).join("、");
+      confEl.textContent = `该键已分配给「${names}」，保存后将与它们叠加共用（不会替换，可随时重录）。`;
       confEl.hidden = false;
     } else {
       confEl.hidden = true;
@@ -1770,11 +1818,7 @@ async function saveCapture(){
   if(res && res.bindings){
     bindings = res.bindings;
   } else {
-    if(newChord){
-      for(const k of Object.keys(bindings)){
-        if(k !== actId && bindings[k] === newChord) bindings[k] = "";
-      }
-    }
+    // 自由叠加：仅更新被重录的功能，同键的其他功能保持不动。
     bindings[actId] = newChord;
   }
   stopCapture();
@@ -1895,17 +1939,28 @@ function syncConfigUI(cfg){
   const sens = document.getElementById("cfgSens");
   const tpSens = document.getElementById("cfgTpSens");
   const trig = document.getElementById("cfgTrig");
+  const trigRel = document.getElementById("cfgTrigRel");
+  const trigHold = document.getElementById("cfgTrigHold");
   if(document.activeElement !== dzL) dzL.value = config.deadzone_left;
   if(document.activeElement !== sens) sens.value = config.look_sensitivity;
   if(document.activeElement !== tpSens) tpSens.value = config.touchpad_sensitivity;
   if(document.activeElement !== trig) trig.value = config.trigger_threshold;
+  if(trigRel && document.activeElement !== trigRel) trigRel.value = config.trigger_release;
+  if(trigHold && document.activeElement !== trigHold) trigHold.value = config.trigger_min_hold;
   document.getElementById("cfgDzLVal").textContent = Math.round(config.deadzone_left * 100) + "%";
   document.getElementById("cfgSensVal").textContent = Number(config.look_sensitivity).toFixed(2) + "×";
   document.getElementById("cfgTpSensVal").textContent = Number(config.touchpad_sensitivity).toFixed(2) + "×";
   document.getElementById("cfgTrigVal").textContent = Math.round(config.trigger_threshold * 100) + "%";
+  if(document.getElementById("cfgTrigRelVal")) document.getElementById("cfgTrigRelVal").textContent = Math.round(config.trigger_release * 100) + "%";
+  if(document.getElementById("cfgTrigHoldVal")) document.getElementById("cfgTrigHoldVal").textContent = Number(config.trigger_min_hold).toFixed(2) + "s";
   document.getElementById("cfgInvertY").checked = !!config.invert_y;
   document.getElementById("cfgSwitchA").checked = !!config.nintendo_confirm_east;
   document.getElementById("cfgAutoAlt").checked = !!config.auto_alt_mouse_mode;
+  document.getElementById("cfgSuppressClick").checked = config.suppress_click_while_tool !== false;
+  document.getElementById("cfgMenuNavigation").checked = !!config.menu_navigation;
+  document.getElementById("cfgMenuNavigation").disabled = !!window.AndroidPad || !menuNavAvailable;
+  const menuNavHint = document.getElementById("cfgMenuNavHint");
+  if(menuNavHint) menuNavHint.style.display = menuNavAvailable ? "none" : "block";
   document.getElementById("cfgAnyWin").checked = !!config.target_any_window;
   const dzLPct = Math.max(14, Math.round(config.deadzone_left * 68)) + "%";
   const dzRPct = Math.max(14, Math.round(config.deadzone_right * 68)) + "%";
@@ -1956,6 +2011,19 @@ function zeroFrameHint(device, state){
     return "Switch 2 Pro 使用私有协议，Windows 原生 HID 读不到输入。请通过 Steam（启用 Switch Pro 支持）或厂商驱动接入，或在左侧切换到 XInput / DirectInput 通道。";
   }
   if((device.transport || "").indexOf("hid") === 0){
+    const unsup = device.hid_unsupported || "";
+    const hs = device.hid_handshake || "";
+    const attempts = Number(device.hid_read_attempts || 0);
+    const timeouts = Number(device.hid_read_timeouts || 0);
+    if(unsup){
+      return `已收到 HID 报文，但格式不被解析（${unsup}）。常见于第三方/仿制手柄使用非标准报告 ID，或固件在私有协议模式；请改用 USB 线连接或厂商驱动。`;
+    }
+    if(hs && /fail/.test(hs)){
+      return `Switch 握手命令写入失败（${hs}），设备可能停在非标准报告模式而不发数据。请改用 USB 线连接、关闭 Steam Input / reWASD 后重新扫描。`;
+    }
+    if(attempts > 0 && timeouts >= attempts){
+      return `HID 句柄已打开，但 ${attempts} 次读帧全部超时/零字节：设备一帧都没发。优先检查是否被 Steam Input / reWASD 独占或隐藏、是否选到了不产生数据的 HID 接口（当前接口 ${device.hid_usage || "未知"}），或改用 USB 线连接。`;
+    }
     return `原生 HID 句柄已打开，但报文没有被解析${rid ? `（最近报文 ID ${rid}）` : ""}。常见于蓝牙 Switch Pro 或句柄被 Steam 独占：改用 USB 线连接、关闭 Steam 的控制器支持后重新扫描，或在左侧切换到其它通道。`;
   }
   return "设备在线但没有输入数据。请在左侧设备列表切换另一台设备，或关闭 Steam Input / reWASD 等虚拟手柄工具后重新扫描。";
@@ -1977,6 +2045,7 @@ function applyState(state){
   const devices = state.devices || (device ? [device] : []);
   reading = state.reading || reading;
   enabled = state.enabled !== false;
+  if(typeof state.menu_nav_available === "boolean") menuNavAvailable = state.menu_nav_available;
   if(state.config) syncConfigUI(state.config);
   if(Array.isArray(state.actions) && state.actions.length) actionsCatalog = state.actions;
 
@@ -2108,6 +2177,33 @@ function applyState(state){
     else if(m === "bt-simple"){ diagMode.textContent = "蓝牙简化 · 已尝试恢复"; diagMode.className = "warn"; }
     else if(m){ diagMode.textContent = modeLabels[m] || m; diagMode.className = "ok"; }
     else { diagMode.textContent = "未识别"; diagMode.className = ""; }
+  }
+  const dHidRead = document.getElementById("diagHidRead");
+  if(dHidRead){
+    if(!device || !device.native_hid){ dHidRead.textContent = "—"; dHidRead.className = ""; }
+    else {
+      const attempts = Number(device.hid_read_attempts || 0);
+      const timeouts = Number(device.hid_read_timeouts || 0);
+      dHidRead.textContent = `${attempts} 次 / ${timeouts} 次`;
+      dHidRead.className = attempts && timeouts >= attempts ? "warn" : (attempts ? "ok" : "");
+    }
+  }
+  const dHidUnsup = document.getElementById("diagHidUnsupported");
+  if(dHidUnsup){
+    const v = device && device.hid_unsupported ? device.hid_unsupported : "";
+    dHidUnsup.textContent = v || (device && device.native_hid ? "无" : "—");
+    dHidUnsup.className = v ? "warn" : "";
+  }
+  const dHidHand = document.getElementById("diagHidHandshake");
+  if(dHidHand){
+    const v = device && device.hid_handshake ? device.hid_handshake : "";
+    dHidHand.textContent = v || (device && device.native_hid ? "未执行" : "—");
+    dHidHand.className = v && /fail/.test(v) ? "warn" : (v ? "ok" : "");
+  }
+  const dHidUsage = document.getElementById("diagHidUsage");
+  if(dHidUsage){
+    dHidUsage.textContent = (device && device.hid_usage) || "—";
+    dHidUsage.className = "";
   }
   const diagBuild = document.getElementById("diagBuild");
   if(diagBuild) diagBuild.textContent = state.build_id || "—";
@@ -2419,9 +2515,15 @@ function bindConfigInputs(){
   document.getElementById("cfgSens").oninput = e => push({look_sensitivity: parseFloat(e.target.value)});
   document.getElementById("cfgTpSens").oninput = e => push({touchpad_sensitivity: parseFloat(e.target.value)});
   document.getElementById("cfgTrig").oninput = e => push({trigger_threshold: parseFloat(e.target.value)});
+  const trigRel = document.getElementById("cfgTrigRel");
+  const trigHold = document.getElementById("cfgTrigHold");
+  if(trigRel) trigRel.oninput = e => push({trigger_release: parseFloat(e.target.value)});
+  if(trigHold) trigHold.oninput = e => push({trigger_min_hold: parseFloat(e.target.value)});
   document.getElementById("cfgInvertY").onchange = e => push({invert_y: e.target.checked});
   document.getElementById("cfgSwitchA").onchange = e => push({nintendo_confirm_east: e.target.checked});
   document.getElementById("cfgAutoAlt").onchange = e => push({auto_alt_mouse_mode: e.target.checked});
+  document.getElementById("cfgSuppressClick").onchange = e => push({suppress_click_while_tool: e.target.checked});
+  document.getElementById("cfgMenuNavigation").onchange = e => push({menu_navigation: e.target.checked});
   document.getElementById("cfgAnyWin").onchange = e => push({target_any_window: e.target.checked});
 }
 bindConfigInputs();

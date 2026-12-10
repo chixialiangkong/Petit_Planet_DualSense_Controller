@@ -632,6 +632,12 @@ class NativeHidReader:
         self.frames_received = 0
         self.last_report_id = 0
         self.unsupported_reports: dict[int, int] = {}
+        # 只读诊断：区分「设备完全不发数据」与「发了但格式不认识」。
+        # read_attempts=ReadFile 调用数；read_timeouts=120ms 超时或 0 字节；
+        # handshake_results=Switch 握手三条命令的写入结果（None=未发送）。
+        self.read_attempts = 0
+        self.read_timeouts = 0
+        self.handshake_results: dict[str, bool] = {}
         # 最后一帧有效输入的时间戳（单调时钟）。read() 据此判断状态是否过期。
         self._last_valid_at = 0.0
         # DualSense 报告模式跟踪。蓝牙 input_len=78B、USB=64B；一旦见过 0x31
@@ -711,6 +717,9 @@ class NativeHidReader:
             self.frames_received = 0
             self.last_report_id = 0
             self.unsupported_reports.clear()
+            self.read_attempts = 0
+            self.read_timeouts = 0
+            self.handshake_results.clear()
             self._last_valid_at = 0.0
             self._reading = Reading(connected=False, name=self.name)
             self.report_mode = ""
@@ -754,16 +763,21 @@ class NativeHidReader:
                 # 部分 Windows HID 驱动要求写入缓冲不小于 OutputReportByteLength，
                 # 短包会被静默丢弃导致设备一直停在 0x3F / 非标准报告上，
                 # 因此短包失败后再补一次 64 字节对齐包。
-                self._write_switch_cmd(handle, bytes([0x80, 0x02]))
+                results = {"80-02": bool(self._write_switch_cmd(handle, bytes([0x80, 0x02])))}
                 time.sleep(0.02)
-                self._write_switch_cmd(handle, bytes([0x80, 0x04]))
+                results["80-04"] = bool(self._write_switch_cmd(handle, bytes([0x80, 0x04])))
                 time.sleep(0.02)
                 pkt = bytearray(64)
                 pkt[0] = 0x01
                 pkt[1] = self._next_pkt()
                 pkt[10] = 0x03
                 pkt[11] = 0x30
-                self._write_raw(handle, bytes(pkt))
+                results["03-30"] = bool(self._write_raw(handle, bytes(pkt)))
+                # 诊断字段与 diag_snapshot() 并发读写：写入必须在锁内完成，
+                # 否则快照里的 dict(self.handshake_results) 可能撞上
+                # 「dictionary changed size during iteration」。
+                with self._lock:
+                    self.handshake_results.update(results)
         except OSError:
             pass
 
@@ -1066,6 +1080,9 @@ class NativeHidReader:
                     kernel32.ResetEvent(event)
                     ov = OVERLAPPED(hEvent=event)
                     read_bytes = wintypes.DWORD(0)
+                    # 诊断计数与 diag_snapshot() 并发读写，统一持锁递增。
+                    with self._lock:
+                        self.read_attempts += 1
                     ok = kernel32.ReadFile(
                         handle,
                         buf,
@@ -1085,6 +1102,8 @@ class NativeHidReader:
                                     break
                             else:
                                 # 超时或取消：先 CancelIoEx，再阻塞等待 I/O 终态，避免提前复用/释放资源
+                                with self._lock:
+                                    self.read_timeouts += 1
                                 kernel32.CancelIoEx(handle, ctypes.byref(ov))
                                 completed = bool(
                                     kernel32.GetOverlappedResult(
@@ -1103,6 +1122,8 @@ class NativeHidReader:
                             self.connected = False
                             break
                     if read_bytes.value <= 0:
+                        with self._lock:
+                            self.read_timeouts += 1
                         continue
                     raw = buf.raw[: read_bytes.value]
                 finally:
@@ -1135,6 +1156,24 @@ class NativeHidReader:
             kind=self._kind(),
             report_mode=self.report_mode,
         )
+
+    def diag_snapshot(self) -> dict[str, object]:
+        """只读诊断快照：线程安全地取出「为什么读不到帧」的计数与结果。"""
+        with self._lock:
+            attempts = self.read_attempts
+            timeouts = self.read_timeouts
+            unsupported = dict(self.unsupported_reports)
+            handshake = dict(self.handshake_results)
+        return {
+            "hid_read_attempts": attempts,
+            "hid_read_timeouts": timeouts,
+            "hid_unsupported": ", ".join(
+                f"0x{rid:02X}×{count}" for rid, count in sorted(unsupported.items())
+            ),
+            "hid_handshake": ", ".join(
+                f"{name}:{'ok' if ok else 'fail'}" for name, ok in sorted(handshake.items())
+            ),
+        }
 
     def read(self) -> Reading:
         with self._lock:

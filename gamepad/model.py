@@ -124,6 +124,15 @@ class Device:
     # 当前报告模式：usb-full / bt-full / bt-simple / ""（未知）。
     # bt-simple 是「玩一会儿只剩左摇杆」的根因，需要单独显示并主动恢复。
     report_mode: str = ""
+    # 只读诊断：原生 HID 「已连接但零帧」的原因定位。
+    # hid_read_attempts/read_timeouts 区分设备不发数据与读取失败；
+    # hid_unsupported 记录收到但未解析的报文 ID；hid_handshake 记录 Switch 握手写入结果；
+    # hid_usage 是实际打开的 HID 接口 UsagePage/Usage（多接口手柄可能选错）。
+    hid_read_attempts: int = 0
+    hid_read_timeouts: int = 0
+    hid_unsupported: str = ""
+    hid_handshake: str = ""
+    hid_usage: str = ""
 
     @property
     def device_id(self) -> str:
@@ -163,6 +172,11 @@ class Device:
             "last_report_id": self.last_report_id,
             "activity": self.activity,
             "report_mode": self.report_mode,
+            "hid_read_attempts": self.hid_read_attempts,
+            "hid_read_timeouts": self.hid_read_timeouts,
+            "hid_unsupported": self.hid_unsupported,
+            "hid_handshake": self.hid_handshake,
+            "hid_usage": self.hid_usage,
         }
 
 

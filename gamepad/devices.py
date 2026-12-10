@@ -539,6 +539,15 @@ def _hid_physical_key(pad: dict) -> str | None:
     return None
 
 
+def _copy_hid_diag(dev: Device, reader) -> None:
+    """把读取器的只读诊断计数同步到设备，供 UI 定位「已连接但零帧」。"""
+    snapshot = getattr(reader, "diag_snapshot", None)
+    if not callable(snapshot):
+        return
+    for key, value in snapshot().items():
+        setattr(dev, key, value)
+
+
 def discover(
     backend: XInputBackend | None = None,
     *,
@@ -618,6 +627,10 @@ def discover(
                     serial=serial,
                     native_hid=True,
                     input_len=int(pad.get("input_len", 0) or 0),
+                    hid_usage="0x{:02X}/0x{:02X}".format(
+                        int(pad.get("usage_page", 0) or 0),
+                        int(pad.get("usage", 0) or 0),
+                    ),
                 )
             )
             native_idx += 1
@@ -675,6 +688,7 @@ class GamepadManager:
                         rid = int(getattr(reader, "last_report_id", 0) or 0)
                         dev.last_report_id = f"0x{rid:02X}" if rid else ""
                         dev.report_mode = str(getattr(reader, "report_mode", "") or "")
+                        _copy_hid_diag(dev, reader)
                     else:
                         dev.connected = False
                         dev.data_ok = False
@@ -732,6 +746,7 @@ class GamepadManager:
                 device.report_mode = str(getattr(reading, "report_mode", "") or "") or str(
                     getattr(reader, "report_mode", "") or ""
                 )
+                _copy_hid_diag(device, reader)
                 return reading
             if device.transport == "winmm":
                 return self.winmm.read(device.index, device=device)

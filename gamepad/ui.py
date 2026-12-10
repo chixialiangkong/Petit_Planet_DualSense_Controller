@@ -306,7 +306,13 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/config":
-            updated = self.hub.update_config(payload)
+            try:
+                updated = self.hub.update_config(payload)
+            except (TypeError, ValueError):
+                # 前端/手工请求塞进非数字值时按 400 返回，绝不让异常穿透成
+                # 请求线程崩溃（HTTPServer 会把 traceback 打到无控制台的 stderr）。
+                self._json({"ok": False, "error": "invalid config values"}, code=400)
+                return
             self._json({"config": updated})
             return
 

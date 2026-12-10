@@ -203,93 +203,34 @@ def parse_chords(chord: str) -> tuple[tuple[Button | None, Button], ...]:
 
 
 def validate_bindings(bindings: dict[str, str]) -> str | None:
-    """校验改键映射语义。
+    """校验改键映射：自由叠加（搭积木），默认方案只是出厂预设。
 
-    1. 用户把「按住型(hold)动作」自定义成组合键修饰键时拒绝 —— 这类配置
-       容易在按住时误触发持续动作，是历史遗留的保守保护。
-    2. 同一个双键组合被两个动作占用时拒绝（真冲突）。
+    任何功能都可以绑到任意单键或组合键，且多个功能可以共用同一个键 / 组合键
+    同时触发——这正是「叠加」（如 A 键同时是交互/跳跃/确认、B 键同时是手机/
+    取消）的语义。因此这里不再以「占用冲突」为由拒绝任何绑定：
 
-    注意：long 型动作不受 (1) 限制。它带短按/长按阈值，ChordResolver 会用
-    _modifier_used 在组合键触发时抑制该键的单键动作，因此 RB 可以合法地
-    一键三态（短按 F3 / 按住慢走 / RB+十字键滚轮）。单键多动作的「叠加」
-    （如 south 同时是交互/跳跃/确认）也始终合法。
+    - 单键多动作叠加（south = 交互 + 跳跃 + 确认）始终合法；
+    - hold/long 单键兼作组合修饰键（LB = 短按冲刺，又是 LB+↑ 星湾的修饰键）
+      由 ChordResolver 的 _modifier_used 隔离，合法；
+    - 两个动作绑到同一组合键也合法（同帧一起触发，由用户自行决定）。
+
+    保留此函数是为了调用方与历史兼容；类型合法性（绑定值必须为字符串）在
+    BindingStore.update() 中检查。无语义冲突时返回 None。
     """
-    modifier_chords: dict[Button, list[str]] = {}
-    singles: list[tuple[str, Button]] = []
-    occupied: dict[str, str] = {}
-    for action_id, raw_chord in bindings.items():
-        if action_id not in ACTIONS_BY_ID:
-            continue
-        for mod, key in parse_chords(raw_chord):
-            if mod is not None:
-                if action_id not in modifier_chords.setdefault(mod, []):
-                    modifier_chords[mod].append(action_id)
-            else:
-                singles.append((action_id, key))
-        for alias in chord_aliases(raw_chord):
-            if "+" not in alias:
-                continue
-            other = occupied.get(alias)
-            if other and other != action_id:
-                return (
-                    f"组合键 {alias} 同时被「{ACTIONS_BY_ID[other].name}」"
-                    f"和「{ACTIONS_BY_ID[action_id].name}」占用"
-                )
-            occupied[alias] = action_id
-
-    for action_id, key in singles:
-        spec = ACTIONS_BY_ID[action_id]
-        if spec.mode == "hold" and key in modifier_chords:
-            chord_id = modifier_chords[key][0]
-            chord_name = ACTIONS_BY_ID[chord_id].name
-            return (
-                f"按键 {key.value} 已用于按住操作「{spec.name}」，"
-                f"不能同时作为组合键「{chord_name}」的修饰键"
-            )
     return None
 
 
 def sanitize_incompatible_bindings(bindings: dict[str, str]) -> list[str]:
-    """清理历史存档中不兼容的「hold 单键被当组合键修饰键」配置，返回被清理的动作 ID 列表。
+    """自由叠加（搭积木）：加载存档时不清理任何绑定，返回空列表。
 
-    long 型动作不在此列：RB 的「短按 F3 / 按住慢走 / RB+十字键滚轮」三态是
-    合法设计，ChordResolver 用 _modifier_used 隔离，不应被清理。
+    旧版本会在加载时把「同一组合键被多个动作占用」的动作静默清空成未绑定，
+    这与叠加语义冲突，也是用户反馈「用着用着变未绑定 / 无法重录」的根因之一。
+    ChordResolver 已用 _modifier_used / _consumed_keys 把修饰键、组合键、单键
+    叠加三种情形完整隔离，多个功能共用一键可安全同时触发，无需清理。
+
+    保留此函数是为了调用方与历史兼容（load() 仍调用它），但不改动任何绑定。
     """
-    cleared: list[str] = []
-    modifier_chords: dict[Button, list[str]] = {}
-    hold_singles: dict[Button, list[str]] = {}
-
-    for action_id, raw_chord in bindings.items():
-        if action_id not in ACTIONS_BY_ID:
-            continue
-        for mod, key in parse_chords(raw_chord):
-            if mod is not None:
-                if action_id not in modifier_chords.setdefault(mod, []):
-                    modifier_chords[mod].append(action_id)
-            elif ACTIONS_BY_ID[action_id].mode == "hold":
-                hold_singles.setdefault(key, []).append(action_id)
-
-    for btn, hold_ids in hold_singles.items():
-        chord_ids = modifier_chords.get(btn)
-        if not chord_ids:
-            continue
-        all_chords_default = all(
-            normalize_chord(bindings.get(cid, "")) == DEFAULT_BINDINGS.get(cid, "")
-            for cid in chord_ids
-        )
-        custom_holds = [
-            hid for hid in hold_ids
-            if normalize_chord(bindings.get(hid, "")) != DEFAULT_BINDINGS.get(hid, "")
-        ]
-        if all_chords_default and custom_holds:
-            for hid in custom_holds:
-                bindings[hid] = ""
-                cleared.append(hid)
-        else:
-            for cid in chord_ids:
-                bindings[cid] = ""
-                cleared.append(cid)
-    return cleared
+    return []
 
 
 class BindingStore:
@@ -375,11 +316,10 @@ class BindingStore:
                 if not isinstance(chord, str):
                     raise BindingValidationError(f"按键绑定「{action_id}」必须为字符串")
                 norm = normalize_chord(chord)
-                # 若同一组合键已被其他功能占用，自动解除旧占用避免冲突
-                if norm:
-                    for other_id, other_chord in list(next_bindings.items()):
-                        if other_id != action_id and other_chord and chords_overlap(norm, other_chord):
-                            next_bindings[other_id] = ""
+                # 自由叠加（搭积木）：一个键可被任意多个功能共用，重录某个功能
+                # 绝不触碰其他功能的绑定。默认方案只是出厂预设，用户可任意重组。
+                # 旧逻辑会在此自动清空占用同键的其他动作，导致默认叠加在 A 键的
+                # 「交互/跳跃/确认」被重录一个后其余变未绑定且无法录回——已移除。
                 next_bindings[action_id] = norm
 
         err = validate_bindings(next_bindings)

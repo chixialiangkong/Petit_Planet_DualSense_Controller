@@ -9,13 +9,21 @@ import time
 
 from .bindings import ACTION_CATALOG, BindingStore, ChordResolver
 from .devices import GamepadManager, list_hid_pads
-from .engine import Engine, EngineConfig
+from .engine import ConfigStore, Engine, EngineConfig
 from .haptic_config import HapticStore
 from .haptic_runtime import HapticRuntime
 from .hid_native import DUALSENSE_PIDS, SONY_VID
 from .model import Button, Kind, Reading
+from .menu_navigation import (
+    AVAILABLE as MENU_NAV_AVAILABLE,
+    CAPTURE_INTERVAL,
+    MAX_FRAME_AGE,
+    MENU_EXIT_GRACE,
+    MenuCapture,
+    MenuSelection,
+)
 from .profiles import profile_for
-from .sink import USER32, InputSink, game_status, is_admin
+from .sink import USER32, InputSink, cursor_pos, foreground_game_client, game_status, is_admin
 from .touchpad import TouchpadProcessor
 from .ui import build_fingerprint
 
@@ -32,6 +40,128 @@ DISCONNECT_GRACE_FRAMES = 3  # 连续 3 帧读不到才松手，容忍蓝牙/USB
 # 2 帧上限（默认约 16.7ms）既保留低帧率下的速度补偿，又把长卡顿的
 # 单帧位移砍到约 25px。用 interval 的倍数而非绝对值，--fps 变化时仍成立。
 MAX_DT_FRAMES = 2.0
+
+# P2-2：A 键的「确认点击」延迟窗口（秒）。玩家先按 A、随后才按下 RT（使用工具）
+# 时，点击已在 A 按下帧发出，抑制来不及。把点击推迟一小段时间再提交，窗口内
+# 若 RT 进入 held 就追溯性取消。60ms 约 7 帧@120Hz，覆盖常见的先后按节奏，
+# 又不会让菜单确认有可感知的迟滞。
+CLICK_SUPPRESS_WINDOW = 0.06
+
+
+def _log_runtime_error(text: str) -> None:
+    """把运行时异常落盘：windowed 模式没有控制台，用户只能靠日志反馈问题。
+
+    与 __main__ 的 _log_startup_note 写入同一路径（LOCALAPPDATA/PetitPad/error.log），
+    异常本身绝不外抛，避免「写日志失败」变成第二次崩溃。
+    """
+    try:
+        import os
+        import tempfile
+        import traceback
+        from pathlib import Path
+
+        base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "PetitPad"
+        base.mkdir(parents=True, exist_ok=True)
+        with (base / "error.log").open("a", encoding="utf-8") as fh:
+            fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {text}\n")
+            fh.write(traceback.format_exc())
+    except Exception:
+        pass
+
+
+def filter_taps_while_tool_held(
+    held: set[str], tapped: set[str], suppress: bool
+) -> set[str]:
+    """手持工具时剔除会干扰跳跃的鼠标左键点击，返回过滤后的 tapped 集合。
+
+    .. note::
+        运行时链路已改用 :class:`ClickSuppressor`（按时间窗口追溯取消，能处理
+        「A 先按下、RT 后按下」的顺序），本函数不再被主循环调用，仅保留给单测
+        与旧配置兼容参考；请勿在新代码里依赖它。
+
+    游戏里鼠标左键 = 使用工具。A/× 默认叠加了「确认点击」（点按鼠标左键），
+    拿着鱼竿/锄头按 A 本意是跳跃/翻越/交互，这个多余点击却被游戏判定成
+    「使用工具」，导致手持工具时无法跳跃。捕虫网/赶海钳本身允许持有跳跃，
+    且工具使用走 RT(use_tool)，所以剔除 A 的点击对它们没有副作用。
+
+    只剔除 confirm_click（其输出为鼠标左键点按），不动其它 tap；触控板点击
+    是独立输入，不受影响。suppress=False 时原样返回（恢复旧行为）。
+    """
+    if not suppress or "use_tool" not in held:
+        return tapped
+    filtered = set(tapped)
+    filtered.discard("confirm_click")
+    return filtered
+
+
+class ClickSuppressor:
+    """带短延迟的确认点击抑制器（P2-2）。
+
+    A 键的 confirm_click 在按下帧就进入 tapped；若玩家随后才按下 RT，同步
+    过滤看不到 use_tool，点击已无法撤回。这里把该点击推迟 CLICK_SUPPRESS_WINDOW
+    再提交：
+
+    - 提交时 RT 已按住 → 整批追溯性取消；
+    - 窗口走完 → 逐帧放行，每记仍是完整 down→up；
+    - 关掉开关或 bypass=True（截屏菜单导航激活等场景）→ 完全透传：既不延迟
+      也不取消，**已挂起的点击必须放行，不能被丢弃**（否则玩家那一次
+      「确认」凭空消失）。
+
+    连点不会被合并：窗口内再次点按会顺延整批窗口并累计一记待发点击，之后
+    每帧放行一记，N 次点按仍产生 N 次点击。所有状态都在实例内，reset() 清空，
+    便于失焦/断连/测试隔离。
+    """
+
+    # 挂起队列上限：正常连点远达不到，仅防御异常输入造成的无界增长。
+    MAX_PENDING = 4
+
+    def __init__(self) -> None:
+        self._pending: list[float] = []
+
+    def reset(self) -> None:
+        self._pending.clear()
+
+    @property
+    def pending(self) -> bool:
+        return bool(self._pending)
+
+    def submit(
+        self,
+        tapped: set[str],
+        held: set[str],
+        suppress: bool,
+        now: float,
+        *,
+        bypass: bool = False,
+    ) -> set[str]:
+        result = set(tapped)
+
+        # 先处理挂起队列：只有「RT 在窗口内按下」才取消，其余情况一律放行。
+        if self._pending:
+            if "use_tool" in held:
+                self.reset()
+            elif (not suppress or bypass
+                    or now - self._pending[-1] >= CLICK_SUPPRESS_WINDOW):
+                result.add("confirm_click")
+                self._pending.pop(0)
+
+        if bypass or not suppress:
+            return result
+
+        if "use_tool" in held:
+            # RT 已按住：同步丢弃本次点击（覆盖「先按 RT 再按 A」）。
+            result.discard("confirm_click")
+            return result
+
+        if "confirm_click" in tapped:
+            # RT 未按住：挂起，等一个短窗口看玩家是否会补按 RT。新点按刷新窗口
+            # 末位时间戳（整批顺延），保证最后一次点按后仍有完整窗口等待 RT。
+            result.discard("confirm_click")
+            if len(self._pending) >= self.MAX_PENDING:
+                self._pending.pop(0)
+            self._pending.append(now)
+        return result
+
 
 # winmm: timeBeginPeriod / timeEndPeriod 成功时返回 TIMERR_NOERROR(0)。
 TIMERR_NOERROR = 0
@@ -95,6 +225,10 @@ class Hub:
             "active_modifiers": [],
             "capture_active": False,
             "fps": 120,
+            # 空壳打包（scripts/build_clean.ps1 顶替 menu_navigation）时该标志为
+            # False，界面据此把「对话和背包导航」开关置灰并说明原因，避免用户
+            # 勾了一个没有任何效果的开关。
+            "menu_nav_available": MENU_NAV_AVAILABLE,
             "game_running": False,
             "foreground": False,
             "game_title": "",
@@ -234,18 +368,26 @@ class Daemon:
         index: int = 0,
         store: BindingStore | None = None,
         haptic_store: HapticStore | None = None,
+        config_store: ConfigStore | None = None,
     ) -> None:
         self.hub = hub or Hub()
         self.hub.owner = self
         self.manager = GamepadManager()
         self.backend = self.manager.xinput
-        self.engine = Engine()
+        self.config_store = config_store or ConfigStore()
+        self.engine = Engine(self.config_store.load(EngineConfig()))
         self.store = store or BindingStore()
         self.haptic_store = haptic_store or HapticStore()
         self.haptic_runtime = HapticRuntime()
         # 真实游戏事件注入点；没有检测器时保持为空，触觉层绝不凭 A 键猜钓鱼事件。
         self.haptic_game_events: dict = {}
         self.resolver = ChordResolver()
+        self.click_suppressor = ClickSuppressor()
+        self.menu_capture = MenuCapture()
+        self.menu_selection = MenuSelection()
+        self._menu_consuming = False
+        self._menu_armed = False
+        self._last_menu_at = 0.0
         self.touchpad = TouchpadProcessor()
         self.sink = InputSink()
         self.devices = []
@@ -261,6 +403,11 @@ class Daemon:
         self._capture_until = 0.0
         self._last_toggle = 0.0
         self._auto_switch_at = 0.0
+        # 逐帧异常隔离：单帧异常不再杀死整个主循环（否则表现为「用几分钟突然
+        # 不能操控，只能重启」）。连续异常时松手防卡键、节流写日志、超过阈值
+        # 尝试重置读取管线，给偶发 ctypes/HID 错误自愈机会。
+        self._frame_error_streak = 0
+        self._frame_error_logged = 0
         self._profile_cache: dict = {}
         self._cached_game_status: dict = game_status()
         # P1-2：后台低频监控线程是否接管了慢速枚举 / 窗口状态刷新。
@@ -275,12 +422,25 @@ class Daemon:
             **self._cached_game_status,
         )
 
+    def _reset_pipeline_locked(self) -> None:
+        """重置输入管线状态（不含松键与清反馈），供断连 / 暂停 / 自愈复用。
+
+        必须与 _clear_input_state_locked 保持一致的字段集合：漏掉菜单状态会让
+        上一会话的 _menu_consuming 残留，菜单结束后继续吞掉移动 / 视角输入。
+        """
+        self.engine.reset()
+        self.resolver.reset()
+        self.click_suppressor.reset()
+        self.touchpad.reset()
+        self.menu_selection.reset()
+        self._menu_consuming = False
+        self._menu_armed = False
+        self._last_menu_at = 0.0
+
     def _clear_input_state_locked(self) -> None:
         """在锁内统一释放输出并重置引擎、组合键和触控板状态。"""
         self.sink.release_all()
-        self.engine.reset()
-        self.resolver.reset()
-        self.touchpad.reset()
+        self._reset_pipeline_locked()
         self.haptic_runtime.reset()
         self.manager.clear_feedback(self._device())
 
@@ -326,6 +486,7 @@ class Daemon:
     def update_config(self, patch: dict) -> dict:
         with self._op_lock:
             updated = self.engine.config.update(patch)
+            self.config_store.save(self.engine.config)
             self.hub.publish(config=updated)
             return updated
 
@@ -567,6 +728,33 @@ class Daemon:
             # 线程异常退出时让主循环恢复同步兜底，避免设备永远不再重扫。
             self._bg_monitor_active = False
 
+    def _menu_monitor(self, stop: threading.Event) -> None:
+        # 与 _background_monitor 同样兜底：sample() 只认 ImportError/OSError/
+        # ValueError，Pillow 与 ctypes 偶发的 RuntimeError / IndexError /
+        # MemoryError 会直接杀死 petitpad-menu 线程，表现为菜单导航悄悄失效。
+        # 这里隔离单轮异常、节流写日志并继续循环，绝不静默退出。
+        logged = 0
+        while not stop.is_set():
+            now = time.monotonic()
+            try:
+                self.menu_capture.sample(
+                    MENU_NAV_AVAILABLE
+                    and self.engine.config.menu_navigation and self.enabled and now >= self._capture_until
+                )
+            except Exception:
+                logged += 1
+                if logged in (1, 30) or logged % 300 == 0:
+                    _log_runtime_error(
+                        f"菜单导航采样连续异常 {logged} 次，已跳过本轮并保持线程运行"
+                    )
+                # 只解除菜单消费态：菜单识别不上了就立刻把输入还给玩家。
+                # 不做整管线 reset，避免误松玩家正按着的移动键。
+                with self._op_lock:
+                    self.menu_selection.reset()
+                    self._menu_armed = False
+                    self._menu_consuming = False
+            stop.wait(max(0, CAPTURE_INTERVAL - (time.monotonic()-now)))
+
     def _device(self):
         if not self.devices:
             return None
@@ -633,9 +821,7 @@ class Daemon:
             if device is None or not self.enabled:
                 if self.sink.active:
                     self.sink.release_all()
-                self.engine.reset()
-                self.resolver.reset()
-                self.touchpad.reset()
+                self._reset_pipeline_locked()
                 self.hub.publish(
                     enabled=self.enabled,
                     device=device.as_dict() if device is not None else None,
@@ -661,9 +847,7 @@ class Daemon:
                 self._disconnect_frames += 1
                 if self._disconnect_frames >= DISCONNECT_GRACE_FRAMES and self.sink.active:
                     self.sink.release_all()
-                self.engine.reset()
-                self.resolver.reset()
-                self.touchpad.reset()
+                self._reset_pipeline_locked()
                 self.hub.publish(
                     enabled=self.enabled,
                     device=device.as_dict(),
@@ -729,27 +913,79 @@ class Daemon:
 
             tapped = set(act_frame.tapped_actions)
             held = set(act_frame.held_actions)
-            if tp_event.swipe:
+            menu_frame = self.menu_capture.latest
+            menu_active = bool(
+                self.engine.config.menu_navigation and menu_frame
+                and (menu_frame.layout.rows or menu_frame.layout.kind == "dialog")
+                and now-menu_frame.captured_at <= MAX_FRAME_AGE
+            )
+            menu_click = False
+            if menu_active:
+                if not self._menu_consuming:
+                    self.sink.release_all()
+                if not cmd.pressed:
+                    self._menu_armed = True
+                self._menu_consuming = True
+                self._last_menu_at = now
+                close_menu = self._menu_armed and "close_ui" in tapped
+                point, click = self.menu_selection.step(
+                    menu_frame, cmd.just_pressed if self._menu_armed else frozenset(),
+                    self._menu_armed and "confirm_click" in tapped and not close_menu,
+                    now, cursor_pos() if self.menu_selection.kind != menu_frame.layout.kind else (0, 0),
+                    close=close_menu,
+                )
+                if point is not None and USER32 is not None and foreground_game_client() == menu_frame.bounds:
+                    menu_click = bool(USER32.SetCursorPos(*point)) and click
+                tapped = {"close_ui"} if close_menu else set()
+                if close_menu:
+                    # 玩家主动关闭界面：当帧立即退出消费态。等宽限期会让移动、
+                    # 视角和按键在菜单关掉后继续被吞掉，表现为「退出后卡一下」。
+                    self.menu_selection.reset()
+                    self._menu_armed = False
+                    self._menu_consuming = False
+            elif (not self.engine.config.menu_navigation
+                    or now-self._last_menu_at >= MENU_EXIT_GRACE):
+                # 菜单帧消失：只保留极短的防闪烁宽限，宽限过后无条件恢复输入。
+                # 原实现按 CONFIRM_TIMEOUT（0.65s）判定，且仍要求「没有按键按住」
+                # 才解除，玩家推着摇杆关掉背包时会长时间无法移动。
+                self.menu_selection.reset()
+                self._menu_armed = False
+                self._menu_consuming = False
+            if self._menu_consuming:
+                held.clear()
+                if not menu_active:
+                    tapped.clear()
+            # 手持工具时抑制 A 键的「确认点击」鼠标左键点击：游戏里左键=使用工具，
+            # 拿着鱼竿/锄头按 A 想跳跃/翻越/交互时，这个多余点击会被判成使用工具，
+            # 导致无法跳跃。工具使用本身走 RT(use_tool)，不受影响。
+            # P2-2：用带短延迟的抑制器覆盖「先按 A、后按 RT」——点击推迟 60ms，
+            # 窗口内 RT 进入 held 就追溯性取消。截屏菜单导航激活时 bypass，不改其时序。
+            tapped = self.click_suppressor.submit(
+                tapped, held, self.engine.config.suppress_click_while_tool, now,
+                bypass=self._menu_consuming,
+            )
+            if tp_event.swipe and not self._menu_consuming:
                 swipe_target = self.store.touchpad_swipes.get(tp_event.swipe, "")
                 if swipe_target:
                     tapped.add(swipe_target)
 
             # 仅 DualSense 特殊优化：切到触控板鼠标模式时自动按住 Alt 显现游戏光标。
-            hold_alt = self._auto_show_mouse_hold(device, tp_event.mode)
+            menu = self._menu_consuming
+            hold_alt = not menu and self._auto_show_mouse_hold(device, tp_event.mode)
             sent = self.sink.apply_actions(
-                move_x=cmd.move_x,
-                move_y=cmd.move_y,
-                look_x=cmd.look_x,
-                look_y=cmd.look_y,
+                move_x=0 if menu else cmd.move_x,
+                move_y=0 if menu else cmd.move_y,
+                look_x=0 if menu else cmd.look_x,
+                look_y=0 if menu else cmd.look_y,
                 held_actions=held,
                 tapped_actions=frozenset(tapped),
-                touch_mouse_dx=tp_event.mouse_dx,
-                touch_mouse_dy=tp_event.mouse_dy,
-                touch_left_tap=tp_event.mouse_left_tap,
-                touch_right_tap=tp_event.mouse_right_tap,
+                touch_mouse_dx=0 if menu else tp_event.mouse_dx,
+                touch_mouse_dy=0 if menu else tp_event.mouse_dy,
+                touch_left_tap=menu_click or (not menu and tp_event.mouse_left_tap),
+                touch_right_tap=not menu and tp_event.mouse_right_tap,
                 hold_alt_override=hold_alt,
                 dt=dt,
-                allow_any_window=self.engine.config.target_any_window,
+                allow_any_window=not menu and self.engine.config.target_any_window,
                 now=now,
             )
 
@@ -762,6 +998,8 @@ class Daemon:
             # )
 
             active_actions = sorted(set(held) | tapped)
+            if menu_click and sent and self.sink.last_send_ok:
+                active_actions.append("confirm_click")
             uipi = bool(gstat.get("uipi_blocked") or (not self.sink.last_send_ok and self.sink.last_error == 5))
             self.hub.publish(
                 enabled=self.enabled,
@@ -792,6 +1030,7 @@ class Daemon:
         stop = stop or self.hub.stop_event
         bg_stop = threading.Event()
         bg_thread: threading.Thread | None = None
+        menu_thread: threading.Thread | None = None
         if not stop.is_set():
             self._bg_monitor_active = True
             bg_thread = threading.Thread(
@@ -801,6 +1040,10 @@ class Daemon:
                 daemon=True,
             )
             bg_thread.start()
+            menu_thread = threading.Thread(
+                target=self._menu_monitor, args=(bg_stop,), name="petitpad-menu", daemon=True,
+            )
+            menu_thread.start()
 
         with _high_res_timer():
             next_tick = time.monotonic()
@@ -812,11 +1055,43 @@ class Daemon:
                     # 最多只补 2 帧，超出部分丢弃；max(0.0) 防时钟回拨产生负 dt。
                     dt = min(self.interval * MAX_DT_FRAMES, max(0.0, now - last))
                     last = now
-                    self._hotkey()
-                    # 后台线程缺席（异常退出 / 单测）时才在主循环兜底重扫。
-                    if not self._bg_monitor_active:
-                        self._rescan(now)
-                    self.step(dt)
+                    try:
+                        self._hotkey()
+                        # 后台线程缺席（异常退出 / 单测）时才在主循环兜底重扫。
+                        if not self._bg_monitor_active:
+                            self._rescan(now)
+                        self.step(dt)
+                        # 一帧成功即清零连续错误计数。
+                        self._frame_error_streak = 0
+                    except Exception:
+                        # 单帧异常绝不能终止主循环——这是「跑几分钟后手柄失灵、
+                        # 只能重启」的高发根因。松手避免卡键，连续异常达到阈值
+                        # 时重置读取/解析状态并落盘日志（节流，避免刷屏）。
+                        self._frame_error_streak += 1
+                        try:
+                            with self._op_lock:
+                                self.sink.release_all()
+                        except Exception:
+                            pass
+                        if self._frame_error_streak in (1, 30, 300) or (
+                            self._frame_error_streak % 3000 == 0
+                        ):
+                            self._frame_error_logged += 1
+                            _log_runtime_error(
+                                f"主循环第 {self._frame_error_streak} 帧连续异常 "
+                                f"(累计记录 {self._frame_error_logged} 次)，已隔离并松手"
+                            )
+                        if self._frame_error_streak >= 600:
+                            # 连续约 5s 都失败：尝试让读取/解析状态机回到干净态，
+                            # 配合后台重扫争取自愈；计数保留以便下次阈值仍能触发。
+                            # 走统一重置，与断连分支保持同一份字段集合（含
+                            # click_suppressor 与菜单状态，否则卡住的点击与菜单
+                            # 消费态会跟着残留）。
+                            try:
+                                with self._op_lock:
+                                    self._reset_pipeline_locked()
+                            except Exception:
+                                pass
 
                     # P0-2：按绝对截止时间补眠，处理耗时不再叠加到帧周期上。
                     next_tick += self.interval
@@ -832,6 +1107,8 @@ class Daemon:
                 self._bg_monitor_active = False
                 if bg_thread is not None and bg_thread.is_alive():
                     bg_thread.join(timeout=1.5)
+                if menu_thread is not None:
+                    menu_thread.join(timeout=1.0)
                 with self._op_lock:
                     self._clear_input_state_locked()
                     self.manager.close()
