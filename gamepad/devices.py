@@ -370,14 +370,28 @@ class XInputBackend:
     def __init__(self) -> None:
         self.dll = XINPUT
         self.available = self.dll is not None
+        # XInputGetState 成功只说明槽位存在；dwPacketNumber 是否变化才能区分
+        # 「真实手柄在动」与「Steam Input / reWASD 造出的虚拟设备占着槽位」。
+        self._packets: dict[int, int] = {}
+        self._activity: dict[int, int] = {}
 
     def state(self, index: int) -> XINPUT_STATE | None:
         if not self.available:
             return None
         state = XINPUT_STATE()
         if self.dll.XInputGetState(index, ctypes.byref(state)) != 0:
+            self._packets.pop(index, None)
             return None
+        packet = int(state.dwPacketNumber)
+        previous = self._packets.get(index)
+        if previous is not None and packet != previous:
+            self._activity[index] = self._activity.get(index, 0) + 1
+        self._packets[index] = packet
         return state
+
+    def activity(self, index: int) -> int:
+        """该槽位自启动以来出现过的状态变化次数（0 = 从未动过，疑似虚拟设备）。"""
+        return int(self._activity.get(index, 0))
 
     def battery(self, index: int) -> int | None:
         if not self.available or not hasattr(self.dll, "XInputGetBatteryInformation"):
@@ -424,6 +438,7 @@ class XInputBackend:
             right_y=max(-1.0, min(1.0, pad.sThumbRY / 32767.0)),
             left_trigger=pad.bLeftTrigger / 255.0,
             right_trigger=pad.bRightTrigger / 255.0,
+            activity=self.activity(index),
         )
 
 
@@ -551,6 +566,7 @@ def discover(
             serial = str(info.get("serial", "") or "")
             kind, name, vendor, domestic = classify_detail(vid, pid, product)
             battery = backend.battery(index) if hasattr(backend, "battery") else None
+            activity = getattr(backend, "activity", None)
             devices.append(
                 Device(
                     index=index,
@@ -565,6 +581,7 @@ def discover(
                     serial=serial,
                     battery=battery,
                     native_hid=False,
+                    activity=int(activity(index)) if callable(activity) else 0,
                 )
             )
             phys_key = _hid_physical_key(info)
@@ -600,6 +617,7 @@ def discover(
                     path=path,
                     serial=serial,
                     native_hid=True,
+                    input_len=int(pad.get("input_len", 0) or 0),
                 )
             )
             native_idx += 1
@@ -616,13 +634,24 @@ class GamepadManager:
         self._hid_readers: dict[str, NativeHidReader] = {}
         self._lock = threading.RLock()
 
-    def scan(self) -> list[Device]:
+    def scan(self, pads: list[dict] | None = None) -> list[Device]:
+        """扫描在线设备。
+
+        pads 由后台监控线程在锁外预枚举后传入；此时跳过 SetupAPI 全量枚举，
+        避免每 1.2s 一次的慢速 CreateFileW / HidD_* 阻塞 120Hz 主循环。
+        不传时保持原有同步行为（界面「重新扫描」、后台线程缺席时的兜底）。
+        """
         with self._lock:
-            pads = list_hid_pads()
+            if pads is None:
+                pads = list_hid_pads()
             devices = discover(self.xinput, hid_pads=pads)
             active_paths: set[str] = set()
 
             for dev in devices:
+                if not dev.native_hid and dev.transport == "xinput":
+                    activity = getattr(self.xinput, "activity", None)
+                    dev.activity = int(activity(dev.index)) if callable(activity) else 0
+                    continue
                 if dev.native_hid and dev.path:
                     active_paths.add(dev.path)
                     reader = self._hid_readers.get(dev.path)
@@ -630,7 +659,9 @@ class GamepadManager:
                         if reader is not None:
                             reader.close()
                             self._hid_readers.pop(dev.path, None)
-                        reader = NativeHidReader(dev.path, dev.vid, dev.pid, dev.name)
+                        reader = NativeHidReader(
+                            dev.path, dev.vid, dev.pid, dev.name, input_len=dev.input_len
+                        )
                         if reader.start():
                             self._hid_readers[dev.path] = reader
                         else:
@@ -639,34 +670,49 @@ class GamepadManager:
                         dev.connected = reader.connected
                         dev.transport = reader.transport
                         dev.battery = reader.battery
+                        dev.frames = int(getattr(reader, "frames_received", 0))
+                        dev.data_ok = dev.frames > 0
+                        rid = int(getattr(reader, "last_report_id", 0) or 0)
+                        dev.last_report_id = f"0x{rid:02X}" if rid else ""
+                        dev.report_mode = str(getattr(reader, "report_mode", "") or "")
                     else:
                         dev.connected = False
+                        dev.data_ok = False
 
             for stale in list(self._hid_readers):
                 if stale not in active_paths:
                     self._hid_readers.pop(stale).close()
 
-            # 若 XInput 与原生 HID 均无设备，尝试 WinMM 兼容通道，并尽量用 HID 产品名识别国产手柄
-            if not devices and self.winmm.available:
+            # WinMM 兼容通道独立扫描（M1）：不再因为已经发现 XInput / 原生 HID
+            # 设备就跳过。XInput 手柄通常也会出现在 WinMM 的 joystick 枚举里，
+            # 因此跳过已被 XInput 活跃槽位占用的 index，避免同一设备被重复注册；
+            # 独立的 WinMM 手柄（在别的 index）则会被正常发现。
+            if self.winmm.available:
+                xinput_indices = {
+                    d.index for d in devices if d.transport == "xinput"
+                }
                 for slot in range(MAX_CONTROLLERS):
-                    if self.winmm.probe(slot) is not None:
-                        info = pads[slot] if slot < len(pads) else (pads[0] if pads else {})
-                        vid = int(info.get("vid", 0) or 0)
-                        pid = int(info.get("pid", 0) or 0)
-                        product = str(info.get("product", "") or "")
-                        kind, name, vendor, domestic = classify_detail(vid, pid, product)
-                        devices.append(
-                            Device(
-                                index=slot,
-                                kind=kind,
-                                name=name if (vid or product) else f"DirectInput 手柄 #{slot + 1}",
-                                vendor=vendor,
-                                domestic=domestic,
-                                vid=vid,
-                                pid=pid,
-                                transport="winmm",
-                            )
+                    if slot in xinput_indices:
+                        continue
+                    if self.winmm.probe(slot) is None:
+                        continue
+                    info = pads[slot] if slot < len(pads) else (pads[0] if pads else {})
+                    vid = int(info.get("vid", 0) or 0)
+                    pid = int(info.get("pid", 0) or 0)
+                    product = str(info.get("product", "") or "")
+                    kind, name, vendor, domestic = classify_detail(vid, pid, product)
+                    devices.append(
+                        Device(
+                            index=slot,
+                            kind=kind,
+                            name=name if (vid or product) else f"DirectInput 手柄 #{slot + 1}",
+                            vendor=vendor,
+                            domestic=domestic,
+                            vid=vid,
+                            pid=pid,
+                            transport="winmm",
                         )
+                    )
             return devices
 
     def read(self, device: Device) -> Reading:
@@ -679,11 +725,20 @@ class GamepadManager:
                 device.connected = True
                 device.transport = reader.transport
                 device.battery = reader.battery
-                return reader.read()
+                reading = reader.read()
+                device.frames = int(getattr(reader, "frames_received", 0))
+                device.data_ok = bool(getattr(reading, "data_ok", True))
+                device.last_report_id = str(getattr(reading, "last_report_id", "") or "")
+                device.report_mode = str(getattr(reading, "report_mode", "") or "") or str(
+                    getattr(reader, "report_mode", "") or ""
+                )
+                return reading
             if device.transport == "winmm":
                 return self.winmm.read(device.index, device=device)
             device.battery = self.xinput.battery(device.index)
-            return self.xinput.read(device.index, device=device)
+            reading = self.xinput.read(device.index, device=device)
+            device.activity = int(getattr(reading, "activity", 0) or 0)
+            return reading
 
     def rumble(self, device: Device | None, strength: float = 0.45, duration: float = 0.22) -> bool:
         with self._lock:

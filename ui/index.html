@@ -200,6 +200,13 @@
 
   /* 底部悬浮浅蓝药丸 + 纯白胶囊 */
   .canvas-bottom{position:relative;z-index:4;display:flex;flex-direction:column;align-items:center;gap:9px;padding:2px 24px 16px}
+  .notice{
+    width:100%;max-width:620px;box-sizing:border-box;padding:10px 14px;border-radius:10px;
+    border:1px solid var(--line-2);background:var(--warn-bg);
+    color:var(--ink);font-size:12px;line-height:1.65;text-align:left;
+  }
+  .notice[hidden]{display:none}
+  .notice strong{display:block;font-size:13px;font-weight:500;margin-bottom:2px;color:var(--warn)}
   .sky-pill{
     display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 13px;border-radius:999px;
     border:none;background:var(--sky-pill);color:#172230;font-size:12px;font-weight:600;
@@ -343,7 +350,7 @@
   }
   .btn-ghost:active{transform:scale(0.97)}
 
-  /* 20 项游戏动作绑定列表 */
+  /* 30 项游戏动作绑定列表 */
   .action-list{display:flex;flex-direction:column;gap:4px}
   .action-row{
     display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;
@@ -443,12 +450,34 @@
   .dev-meta{min-width:0;flex:1}
   .dev-meta strong{display:block;font-size:12.5px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .dev-meta span{display:block;font-size:12px;color:var(--ink-3);font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+  /* 页签 4：完整按键布局说明 */
+  .layout-notes{display:flex;flex-direction:column;gap:9px}
+  .layout-notes p{margin:0;font-size:12px;line-height:1.65;color:var(--ink-2);padding:9px 11px;border-radius:10px;background:var(--mist)}
+  .layout-notes b{color:var(--ink);font-weight:600}
+  .layout-table-wrap{max-height:420px;overflow:auto;border:1px solid rgba(128,128,128,.22);border-radius:11px}
+  .layout-table{width:100%;border-collapse:collapse;font-size:11.5px}
+  .layout-table th{position:sticky;top:0;background:var(--mist);color:var(--ink-3);font-weight:600;text-align:left;padding:8px 9px;border-bottom:1px solid rgba(128,128,128,.22);z-index:1}
+  .layout-table td{padding:7px 9px;border-bottom:1px solid rgba(128,128,128,.12);color:var(--ink-2);vertical-align:middle}
+  .layout-table tr:last-child td{border-bottom:none}
+  .layout-table td:first-child{color:var(--ink);font-weight:500}
+  .layout-table .lt-mode{font-size:10.5px;color:var(--ink-3);white-space:nowrap}
+  .layout-table .k{display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:19px;padding:0 5px;border-radius:5px;background:var(--sky-soft);border:1px solid rgba(128,128,128,.25);font-size:10.5px;font-weight:600;color:var(--ink)}
   .proto-list{display:flex;flex-direction:column;gap:6px}
   .proto-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:10px;background:var(--mist);font-size:12px}
   .proto-row span{color:var(--ink);font-weight:500}
   .proto-row code{font-family:var(--font-mono);font-size:12px;color:#1E5CA8;background:#E6F1FE;padding:2px 7px;border-radius:999px}
   .proto-row code.ok{color:#126E3B;background:var(--ok-bg)}
   .proto-row code.warn{color:var(--warn);background:var(--warn-bg)}
+  /* 键位布局总览：按手柄物理位置分区，单按/长按/组合一目了然 */
+  .keymap-grid{display:flex;flex-direction:column;gap:9px}
+  .keymap-group{background:var(--mist);border-radius:11px;padding:8px 10px}
+  .keymap-group>h5{margin:0 0 5px;font-size:11.5px;font-weight:700;color:var(--ink-3);letter-spacing:.04em}
+  .km-row{display:grid;grid-template-columns:74px 1fr;gap:8px;align-items:baseline;padding:4px 0;border-top:1px solid rgba(128,128,128,.12)}
+  .km-row:first-of-type{border-top:none}
+  .km-key{font-family:var(--font-mono);font-size:11px;font-weight:700;color:#1E5CA8;white-space:nowrap}
+  .km-desc{font-size:11.5px;color:var(--ink-2);line-height:1.5}
+  .km-desc b{color:var(--ink);font-weight:600}
+  .km-desc em{font-style:normal;color:var(--ink-3)}
 
   /* ---------- Steam 风格线稿动态状态 ---------- */
   .padwrap .btn{cursor:pointer}
@@ -578,7 +607,7 @@
 
     <div class="canvas-scroll">
       <div class="feed">
-        <div class="center-stamp" id="stampText">PetitPad · 星布谷地 24 键全分配 · 组合键与 DualSense 触控板 · 120 Hz</div>
+        <div class="center-stamp" id="stampText">PetitPad · 星布谷地 30 项全分配 · 组合键与 DualSense 触控板 · 120 Hz</div>
 
         <section class="sky-frame" aria-label="控制器线稿实时舞台">
           <div class="studio-plate">
@@ -605,7 +634,7 @@
                   <path d="M8.8 1.5 3.2 9h4.4l-.4 5.5 5.6-7.5H8.4l.4-5.5Z"/>
                 </svg>
               </span>
-              <span id="cardHeading">自动分配《星布谷地》全部 24 项操作</span>
+              <span id="cardHeading">自动分配《星布谷地》全部 30 项操作</span>
             </span>
             <div class="inline-telemetry" aria-label="实时模拟量简报">
               <span>L <b id="miniL">0.0,0.0</b></span>
@@ -615,7 +644,7 @@
             </div>
           </div>
           <p class="muse-card-copy" id="cardCopy">
-            右侧点选任意功能即可在手柄上直接按单键或组合键（如按住 L1/LB + 十字键）重新绑定并保存；DualSense 触控板支持四向快捷手势，按下触控板即可切入「鼠标模式」（左半轻点左键、右半轻点右键）。
+            右侧点选任意功能即可在手柄上直接按单键或组合键（如按住 L1/LB + 十字键）重新绑定并保存；DualSense 触控板支持四向快捷手势，按下触控板即可切入「鼠标模式」并自动显现游戏光标（左半轻点左键、右半轻点右键）。
           </p>
           <button type="button" class="dashed-action" id="quickAction">
             <span id="quickActionText">立即重新扫描原生 HID / XInput 手柄</span>
@@ -626,6 +655,10 @@
     </div>
 
     <div class="canvas-bottom">
+      <div class="notice" id="focusWarn" hidden>
+        <strong id="focusWarnTitle">映射已暂停</strong>
+        <span id="focusWarnText"></span>
+      </div>
       <button type="button" class="sky-pill" id="livePill" title="点击切换到自定义按键页签">
         <span id="livePillText">右侧点选任意功能即可手柄改键</span>
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -700,6 +733,11 @@
             <path d="M10 3.2a6.8 6.8 0 0 0-6.8 6.8c0 2.4.7 4.4 1.8 5.8M10 6.2A3.8 3.8 0 0 0 6.2 10c0 2.6.8 4.4 2.1 5.8M10 9.4c0 2.5.4 4.7 1.5 6.4M13.8 10c0 2-.3 3.9-1 5.4M16.8 10a6.8 6.8 0 0 0-3-5.6"/>
           </svg>
         </button>
+        <button type="button" class="insp-tab" role="tab" aria-selected="false" data-tab="layout" title="完整按键布局说明" aria-label="完整按键布局说明">
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2.5" y="3.5" width="15" height="13" rx="2"/><path d="M2.5 8h15M8 8v8.5M13 8v8.5"/>
+          </svg>
+        </button>
       </div>
     </div>
 
@@ -763,7 +801,7 @@
             </div>
           </div>
           <div class="reset-row">
-            <span style="font-size:12px;color:var(--ink-3)">按下触控板切鼠标模式（左/右轻点即左/右键）</span>
+            <span style="font-size:12px;color:var(--ink-3)">按下触控板切鼠标模式（DualSense 自动显现光标 · 左/右轻点即左/右键）</span>
             <button type="button" class="btn-ghost" id="resetBindings">恢复默认</button>
           </div>
         </section>
@@ -829,7 +867,7 @@
             <input type="range" id="cfgDzL" min="0.04" max="0.40" step="0.02" value="0.18">
           </label>
           <label class="tune-row">
-            <span class="tune-head"><span>右摇杆视角灵敏度</span><code id="cfgSensVal">1.00×</code></span>
+            <span class="tune-head"><span>右摇杆视角灵敏度（行走态）</span><code id="cfgSensVal">1.00×</code></span>
             <input type="range" id="cfgSens" min="0.40" max="2.20" step="0.10" value="1.00">
           </label>
           <label class="tune-row">
@@ -849,9 +887,12 @@
             <input type="checkbox" id="cfgSwitchA">
           </label>
           <label class="check-row">
-            <span>触控板鼠标模式自动按住 Alt 显示光标</span>
-            <input type="checkbox" id="cfgAutoAlt">
+            <span>切到鼠标模式自动显现光标（仅 DualSense · 按住 Alt · 默认开启）</span>
+            <input type="checkbox" id="cfgAutoAlt" checked>
           </label>
+          <p style="font-size:12px;color:var(--ink-3);margin:-2px 0 10px">
+            ⚠️ 触控板「鼠标模式」下会<b>全程按住 Alt</b>，与软件全局热键冲突：如微信截图 <code>Alt+A</code>，走路按 A / 交互 A 都会误触发截图，<code>Alt+W</code> 等也可能触发其它软件功能。建议把微信截图键改成不含 A 的组合，或关闭本开关改用 <code>RS/R3</code> 临时显现光标；再按一次触控板切回手势模式即释放 Alt。
+          </p>
           <label class="check-row">
             <span>任意窗口测试模式（不限游戏前台）</span>
             <input type="checkbox" id="cfgAnyWin">
@@ -864,8 +905,8 @@
             <span id="wheelState">待测试</span>
           </div>
           <p style="font-size:12px;color:var(--ink-3);margin:0 0 10px">
-            RB + 十字键↑/← 向上滚，↓/→ 向下滚；背包/做饭网格光标改用 Back(Share) + 十字键。
-            若手柄组合键无效，先用下面的按钮确认系统层面是否能收到滚轮事件。
+            RB + 十字键↑/← 向上滚，↓/→ 向下滚。下方计数可确认滚轮事件是否真的送达系统：
+            0 = 组合键没触发，非 0 = 事件已送达但游戏没响应。
           </p>
           <div class="inline-telemetry" style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:10px">
             <span>上滚 <b id="wheelUpCount">0</b></span>
@@ -895,11 +936,77 @@
           </div>
           <div class="proto-list">
             <div class="proto-row"><span>游戏窗口 (PetitPlanet.exe)</span><code id="diagGame">未检测到</code></div>
+            <div class="proto-row"><span>手柄数据帧</span><code id="diagFrames">等待设备</code></div>
+            <div class="proto-row"><span>HID 报告模式</span><code id="diagReportMode">—</code></div>
             <div class="proto-row"><span>PetitPad 运行权限</span><code id="diagAdmin">普通权限</code></div>
             <div class="proto-row"><span>输入送达状态 (UIPI)</span><code id="diagSend">就绪</code></div>
-            <div class="proto-row"><span>国产手柄自动归类</span><code class="ok">Xbox 布局</code></div>
-            <div class="proto-row"><span>DualSense 触控板引擎</span><code class="ok">手势 / 鼠标双模</code></div>
+            <div class="proto-row"><span>构建版本</span><code id="diagBuild">—</code></div>
           </div>
+        </section>
+      </div>
+
+      <!-- 页签 4：完整按键布局说明（随当前绑定实时更新） -->
+      <div class="tab-pane" id="pane-layout">
+        <section class="insp-section">
+          <div class="sec-head"><span>键位布局（按手柄分区）</span><span>默认 · 可改键</span></div>
+          <div class="keymap-grid">
+            <div class="keymap-group">
+              <h5>面键 A / B / X / Y</h5>
+              <div class="km-row"><span class="km-key">A / ×</span><span class="km-desc"><b>交互 F + 翻越 Space + 左键确认</b>（同帧叠加）<em> · LB+A 撒种 2</em></span></div>
+              <div class="km-row"><span class="km-key">B / ○</span><span class="km-desc"><b>关闭界面 / 手机</b>（同为 Esc）<em> · LB+B 浇水 3</em></span></div>
+              <div class="km-row"><span class="km-key">X / □</span><span class="km-desc"><b>背包 E</b><em> · LB+X 挖土 1</em></span></div>
+              <div class="km-row"><span class="km-key">Y / △</span><span class="km-desc"><b>星球建设 K</b><em> · LB+Y 聊天 Enter</em></span></div>
+            </div>
+            <div class="keymap-group">
+              <h5>十字键 ↑ / ↓ / ← / →</h5>
+              <div class="km-row"><span class="km-key">↑ 上</span><span class="km-desc"><b>地图 M</b>（短按） / <b>表情 Q</b>（长按）<em> · LB 星湾 X · RB 滚轮↑</em></span></div>
+              <div class="km-row"><span class="km-key">↓ 下</span><span class="km-desc"><b>便携餐食 Z</b><em> · LB 生活指南 G · RB 滚轮↓</em></span></div>
+              <div class="km-row"><span class="km-key">← 左</span><span class="km-desc"><b>精准种植 T</b><em> · LB 络米足迹 L · RB 滚轮↑</em></span></div>
+              <div class="km-row"><span class="km-key">→ 右</span><span class="km-desc"><b>相机 C</b><em> · LB 备忘录 J · RB 滚轮↓</em></span></div>
+            </div>
+            <div class="keymap-group">
+              <h5>肩键 · 扳机</h5>
+              <div class="km-row"><span class="km-key">LB / L1</span><span class="km-desc"><b>冲刺</b>（右键）<em> · 按住作组合前缀</em></span></div>
+              <div class="km-row"><span class="km-key">RB / R1</span><span class="km-desc"><b>星海 F3</b>（短按） / <b>慢走 Ctrl</b>（长按）<em> · 按住 + 十字键 = 滚轮</em></span></div>
+              <div class="km-row"><span class="km-key">LT / L2</span><span class="km-desc"><b>工具环 Tab</b>（按住）</span></div>
+              <div class="km-row"><span class="km-key">RT / R2</span><span class="km-desc"><b>使用工具 = 鼠标左键</b>（按住）</span></div>
+            </div>
+            <div class="keymap-group">
+              <h5>摇杆 · 系统键</h5>
+              <div class="km-row"><span class="km-key">LS 左摇杆</span><span class="km-desc"><b>移动 W / A / S / D</b></span></div>
+              <div class="km-row"><span class="km-key">RS 右摇杆</span><span class="km-desc"><b>转动视角</b>（视角灵敏度）</span></div>
+              <div class="km-row"><span class="km-key">R3 按下</span><span class="km-desc"><b>显示鼠标</b> Alt（按住）</span></div>
+              <div class="km-row"><span class="km-key">Back</span><span class="km-desc"><b>收起工具 R</b>（单按）</span></div>
+              <div class="km-row"><span class="km-key">Start</span><span class="km-desc"><b>活动中心 F2</b>（单按）</span></div>
+              <div class="km-row"><span class="km-key">触控板</span><span class="km-desc"><b>四向手势 / 鼠标模式</b>（DualSense）</span></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="insp-section">
+          <div class="sec-head"><span>叠加与长短按规则</span><span>避免误触</span></div>
+          <div class="layout-notes">
+            <p><b>A / × 三动作叠加：</b>交互 F + 翻越 Space + 确认点击（鼠标左键）同帧一起发出，游戏按当前状态自行决定响应哪个。</p>
+            <p><b>B / ○ 两动作叠加：</b>关闭当前界面 / 取消 与 手机，输出同为 Esc，同帧只发一次。</p>
+            <p><b>RB / R1 一键三态：</b>短按松开 = 星海 F3；按住超过 0.35 秒 = 慢走 LeftCtrl；按住 RB 再按十字键 = 滚轮上/下（此时慢走与 F3 自动让位）。</p>
+            <p><b>十字键 ↑ 长短分流：</b>短按 = 地图 M，长按（≥0.35 秒）= 表情动作 Q；其余三向按住即持续生效。</p>
+            <p><b>LB / L1 修饰层：</b>按住 LB 再按十字键 = 星湾 / 生活指南 / 络米足迹 / 备忘录；按住 LB 再按 Y / X / A / B = 聊天 / 挖土 / 撒种 / 浇水；单按 LB = 冲刺。</p>
+            <p><b>十字键原生功能（无选格模式）：</b>十字键在任何界面下都保持上表原生功能，不会切换为光标选格；光标只在按 R3 或切 DualSense 触控板鼠标模式时显现。</p>
+          </div>
+        </section>
+
+        <section class="insp-section">
+          <div class="sec-head"><span>全部键位对照（点击「自定义按键」页签可改键）</span><span id="layoutCount">30 项</span></div>
+          <div class="layout-table-wrap">
+            <table class="layout-table">
+              <thead><tr><th>功能</th><th>游戏原键</th><th>手柄键</th><th>触发</th></tr></thead>
+              <tbody id="layoutTableBody"></tbody>
+            </table>
+          </div>
+          <p style="font-size:11px;color:var(--ink-3);margin:10px 0 0">
+            手柄键按当前档案显示（Xbox / PlayStation / Switch 布局自动切换）；带「+」的是组合键，带「/」的是等价多组合。
+            本表读取实时绑定，改键后自动刷新。
+          </p>
         </section>
       </div>
     </div>
@@ -909,7 +1016,7 @@
 <!--BOOT-->
 <script>
 /* ============================================================
-   三套 Steam 极简线稿控制器档案 + 完整 20 项《星布谷地》动作目录
+   三套 Steam 极简线稿控制器档案 + 完整 30 项《星布谷地》动作目录
    ============================================================ */
 const PS_BODY = "M308 92 L452 92 C492 92 528 98 548 116 C572 138 588 184 598 242 C606 290 612 340 600 374 C592 396 574 406 554 402 C536 398 524 382 514 358 C502 328 490 296 468 282 C452 273 420 274 380 274 C340 274 308 273 292 282 C270 296 258 328 246 358 C236 382 224 398 206 402 C186 406 168 396 160 374 C148 340 154 290 162 242 C172 184 188 138 212 116 C232 98 268 92 308 92 Z";
 const XBOX_BODY = "M380 94 C332 94 286 100 248 114 C214 127 188 156 176 202 C164 250 156 298 164 344 C170 378 192 396 220 392 C246 388 264 366 280 332 C294 302 308 282 326 276 C348 270 412 270 434 276 C452 282 466 302 480 332 C496 366 514 388 540 392 C568 396 590 378 596 344 C604 298 596 250 584 202 C572 156 546 127 512 114 C474 100 428 94 380 94 Z";
@@ -921,28 +1028,31 @@ const DEFAULT_ACTIONS = [
   {id:"interact", name:"交互 / 拾取", group:"core", key_label:"F", mode:"hold", default_chord:"south"},
   {id:"confirm_click", name:"确认点击", group:"core", key_label:"鼠标左键", mode:"tap", default_chord:"south"},
   {id:"vault", name:"翻越 / 跳跃", group:"core", key_label:"Space", mode:"hold", default_chord:"south"},
-  {id:"close_ui", name:"关闭当前界面", group:"core", key_label:"Esc", mode:"tap", default_chord:"east"},
-  {id:"slow_walk", name:"慢走", group:"core", key_label:"LeftCtrl", mode:"hold", default_chord:"l3"},
-  {id:"meal", name:"便携餐食", group:"core", key_label:"Z", mode:"tap", default_chord:"dpad_down"},
+  {id:"close_ui", name:"关闭当前界面 / 取消", group:"core", key_label:"Esc", mode:"tap", default_chord:"east"},
+  {id:"slow_walk", name:"慢走（按住 RB）", group:"core", key_label:"LeftCtrl", mode:"long", default_chord:"r1"},
+  {id:"meal", name:"便携餐食", group:"core", key_label:"Z", mode:"hold", default_chord:"dpad_down"},
   {id:"show_mouse", name:"显示鼠标", group:"core", key_label:"Alt", mode:"hold", default_chord:"r3"},
   {id:"stow_tool", name:"快速收起工具", group:"core", key_label:"R", mode:"tap", default_chord:"back"},
   {id:"tool_wheel", name:"工具环", group:"menu", key_label:"Tab", mode:"hold", default_chord:"l2"},
   {id:"bag", name:"背包", group:"menu", key_label:"E", mode:"tap", default_chord:"west"},
-  {id:"phone", name:"手机", group:"menu", key_label:"Esc", mode:"tap", default_chord:"start"},
+  {id:"phone", name:"手机", group:"menu", key_label:"Esc", mode:"tap", default_chord:"east"},
   {id:"map", name:"地图", group:"menu", key_label:"M", mode:"tap", default_chord:"dpad_up"},
   {id:"camera", name:"相机", group:"menu", key_label:"C", mode:"tap", default_chord:"dpad_right"},
-  {id:"emote", name:"表情动作", group:"menu", key_label:"Q", mode:"tap", default_chord:"dpad_left"},
+  {id:"emote", name:"表情动作", group:"menu", key_label:"Q", mode:"long", default_chord:"dpad_up"},
   {id:"starbay", name:"星湾", group:"menu", key_label:"X", mode:"tap", default_chord:"l1+dpad_up"},
   {id:"guidebook", name:"生活指南", group:"menu", key_label:"G", mode:"tap", default_chord:"l1+dpad_down"},
   {id:"lomi_trace", name:"络米足迹", group:"menu", key_label:"L", mode:"tap", default_chord:"l1+dpad_left"},
   {id:"memo", name:"备忘录", group:"menu", key_label:"J", mode:"tap", default_chord:"l1+dpad_right"},
   {id:"chat", name:"聊天打字", group:"menu", key_label:"Enter", mode:"tap", default_chord:"l1+north"},
-  {id:"nav_up", name:"光标上", group:"nav", key_label:"↑", mode:"hold", default_chord:"back+dpad_up"},
-  {id:"nav_down", name:"光标下", group:"nav", key_label:"↓", mode:"hold", default_chord:"back+dpad_down"},
-  {id:"nav_left", name:"光标左", group:"nav", key_label:"←", mode:"hold", default_chord:"back+dpad_left"},
-  {id:"nav_right", name:"光标右", group:"nav", key_label:"→", mode:"hold", default_chord:"back+dpad_right"},
   {id:"wheel_up", name:"滚轮上", group:"core", key_label:"滚轮↑", mode:"hold", default_chord:"r1+dpad_up|r1+dpad_left"},
-  {id:"wheel_down", name:"滚轮下", group:"core", key_label:"滚轮↓", mode:"hold", default_chord:"r1+dpad_down|r1+dpad_right"}
+  {id:"wheel_down", name:"滚轮下", group:"core", key_label:"滚轮↓", mode:"hold", default_chord:"r1+dpad_down|r1+dpad_right"},
+  {id:"activity_center", name:"活动中心", group:"menu", key_label:"F2", mode:"tap", default_chord:"start"},
+  {id:"star_sea", name:"星海唤舟", group:"menu", key_label:"F3", mode:"tap", default_chord:"r1"},
+  {id:"planet_build", name:"星球建设", group:"menu", key_label:"K", mode:"tap", default_chord:"north"},
+  {id:"precision_plant", name:"精准种植 / 种植模式切换", group:"menu", key_label:"T", mode:"tap", default_chord:"dpad_left"},
+  {id:"dig_soil", name:"挖土（种植模式）", group:"core", key_label:"1", mode:"tap", default_chord:"l1+west"},
+  {id:"sow_seed", name:"撒种（种植模式）", group:"core", key_label:"2", mode:"tap", default_chord:"l1+south"},
+  {id:"water_crop", name:"浇水（种植模式）", group:"core", key_label:"3", mode:"tap", default_chord:"l1+east"}
 ];
 
 const MODELS = {
@@ -1304,8 +1414,9 @@ let lastState = null;
 let lastConnectedId = "";
 let config = {
   deadzone_left: 0.18, deadzone_right: 0.12, sprint_threshold: 0.88,
-  trigger_threshold: 0.35, look_sensitivity: 1.0, touchpad_sensitivity: 1.0,
-  invert_y: false, nintendo_confirm_east: false, target_any_window: false, auto_alt_mouse_mode: false
+  trigger_threshold: 0.35, look_sensitivity: 1.0,
+  touchpad_sensitivity: 1.0,
+  invert_y: false, nintendo_confirm_east: false, target_any_window: false, auto_alt_mouse_mode: true
 };
 
 // 按键录制器状态
@@ -1420,7 +1531,7 @@ function actionName(id){
 function renderActionLists(){
   const makeRow = spec => {
     const chord = bindings[spec.id] || "";
-    const modeTxt = spec.mode === "hold" ? "按住" : "点按";
+    const modeTxt = spec.mode === "hold" ? "按住" : spec.mode === "long" ? "长按" : "点按";
     const isEditing = capture.actionId === spec.id;
     const isHit = activeActions.has(spec.id);
     return `<button type="button" class="action-row${isEditing ? " editing" : ""}${isHit ? " live-hit" : ""}" data-action-id="${spec.id}">
@@ -1440,6 +1551,43 @@ function renderActionLists(){
   });
 
   renderSwipeSelects();
+  renderLayoutTable();
+}
+
+/* 页签 4：完整键位对照表，直接读实时绑定，改键后自动刷新。 */
+const LAYOUT_NOTES = {
+  slow_walk: "一键三态：短按 F3 / 按住慢走 / RB+十字键滚轮",
+  interact: "与跳跃、确认点击叠加在 A / ×",
+  confirm_click: "与交互、跳跃同时发出",
+  vault: "与交互、确认点击叠加在 A / ×",
+  close_ui: "与手机叠加，输出同为 Esc",
+  phone: "与关闭界面叠加，输出同为 Esc",
+  map: "十字键↑ 短按；长按为表情动作",
+  emote: "十字键↑ 长按（≥0.35 秒）",
+  meal: "十字键↓ 按住；长按在背包里加餐",
+  star_sea: "RB 短按松开；按住 RB 则慢走",
+  wheel_up: "RB 按住 + 十字键↑ / ←",
+  wheel_down: "RB 按住 + 十字键↓ / →",
+};
+function renderLayoutTable(){
+  const body = document.getElementById("layoutTableBody");
+  if(!body) return;
+  const modeTxt = m => m === "hold" ? "按住" : m === "long" ? "长按" : "点按";
+  const order = {core:0, menu:1, nav:2};
+  const rows = [...actionsCatalog].sort((a,b) =>
+    (order[a.group] ?? 3) - (order[b.group] ?? 3));
+  body.innerHTML = rows.map(a => {
+    const chord = bindings[a.id] || "";
+    const note = LAYOUT_NOTES[a.id];
+    return `<tr>
+      <td>${a.name}${note ? `<span style="display:block;font-size:10px;color:var(--ink-3);font-weight:400;margin-top:2px">${note}</span>` : ""}</td>
+      <td><code style="font-size:11px">${a.key_label}</code></td>
+      <td>${renderChordHtml(chord)}</td>
+      <td class="lt-mode">${modeTxt(a.mode)}</td>
+    </tr>`;
+  }).join("");
+  const cnt = document.getElementById("layoutCount");
+  if(cnt) cnt.textContent = rows.length + " 项";
 }
 
 function renderSwipeSelects(){
@@ -1780,16 +1928,37 @@ function renderDeviceList(devices, activeId){
     const isActive = d.id === activeId;
     const bat = typeof d.battery === "number" ? ` · ${d.battery}%` : "";
     const domTag = d.domestic ? " · 国产(Xbox)" : "";
-    const meta = `${transportLabel(d.transport)}${d.usb_id ? " · " + d.usb_id : ""}${domTag}${bat}`;
+    const noFrames = d.data_ok === false;
+    const idleSlot = !noFrames && d.transport === "xinput" && !d.activity;
+    let stateTag = noFrames ? " · 无数据帧" : (d.last_report_id ? ` · ${d.last_report_id}` : (d.frames ? ` · ${d.frames} 帧` : ""));
+    if(idleSlot) stateTag += " · 槽位无变化";
+    const modeTag = d.report_mode === "bt-simple" ? " · 蓝牙简化报告"
+                  : d.report_mode === "bt-full" ? " · 蓝牙完整报告"
+                  : d.report_mode === "usb-full" ? " · USB 完整报告" : "";
+    if(modeTag) stateTag += modeTag;
+    const meta = `${transportLabel(d.transport)}${d.usb_id ? " · " + d.usb_id : ""}${domTag}${bat}${stateTag}`;
+    const dotCls = (noFrames || idleSlot) ? "pause" : (isActive ? "on" : "");
     return `<button type="button" class="dev-item${isActive ? " active" : ""}" data-dev-id="${d.id}">
       <span class="dev-ico">${segIcon(normalizeKind(d.kind))}</span>
       <span class="dev-meta"><strong>${d.name}</strong><span>${meta}</span></span>
-      <span class="dot ${isActive ? "on" : ""}"></span>
+      <span class="dot ${dotCls}"></span>
     </button>`;
   }).join("");
   box.querySelectorAll("[data-dev-id]").forEach(btn => {
     btn.onclick = () => selectDevice(btn.dataset.devId);
   });
+}
+
+function zeroFrameHint(device, state){
+  const usb = device.usb_id || "";
+  const rid = state.last_report_id || "";
+  if(/^057E:20/i.test(usb) && usb.toUpperCase() !== "057E:2009"){
+    return "Switch 2 Pro 使用私有协议，Windows 原生 HID 读不到输入。请通过 Steam（启用 Switch Pro 支持）或厂商驱动接入，或在左侧切换到 XInput / DirectInput 通道。";
+  }
+  if((device.transport || "").indexOf("hid") === 0){
+    return `原生 HID 句柄已打开，但报文没有被解析${rid ? `（最近报文 ID ${rid}）` : ""}。常见于蓝牙 Switch Pro 或句柄被 Steam 独占：改用 USB 线连接、关闭 Steam 的控制器支持后重新扫描，或在左侧切换到其它通道。`;
+  }
+  return "设备在线但没有输入数据。请在左侧设备列表切换另一台设备，或关闭 Steam Input / reWASD 等虚拟手柄工具后重新扫描。";
 }
 
 function setTag(mode){
@@ -1890,13 +2059,13 @@ function applyState(state){
       cardHeading.textContent = `已自动识别 · ${device.name}`;
       if(currentKind === "playstation"){
         cardCopy.textContent = touchpadState.mode === "mouse"
-          ? "DualSense 触控板当前处于「鼠标模式」：单指移动指针、轻点左半=左键、轻点右半=右键，再按一次触控板切回四向快捷手势。"
-          : "DualSense 触控板当前处于「快捷手势模式」：上滑地图 / 下滑相机 / 左滑络米足迹 / 右滑备忘录，按下触控板即可切入鼠标模式。";
+          ? "DualSense 触控板当前处于「鼠标模式」：已自动按住 Alt 显现游戏光标，单指移动指针、轻点左半=左键、轻点右半=右键，再按一次触控板切回四向快捷手势。"
+          : "DualSense 触控板当前处于「快捷手势模式」：上滑地图 / 下滑相机 / 左滑络米足迹 / 右滑备忘录，按下触控板即可切入鼠标模式并自动显现光标。";
       } else {
         const modLbl = MODELS[currentKind].labels.l1;
         cardCopy.textContent = device.domestic
           ? `已识别为国产手柄并归入 Xbox 布局。按住 ${modLbl} + 十字键/Y 触发菜单组合键；点右侧任意功能可直接自定义改键并保存。`
-          : `已自动装载《星布谷地》全部 24 项操作（含 ${modLbl} 组合键层）。点击右侧任意功能可直接录制自定义单键或组合键。`;
+          : `已自动装载《星布谷地》全部 30 项操作（含 ${modLbl} 组合键层）。点击右侧任意功能可直接录制自定义单键或组合键。`;
       }
       quickText.textContent = "发送一次原生震动脉冲测试";
       quickHint.textContent = transportLabel(device.transport);
@@ -1906,23 +2075,86 @@ function applyState(state){
     profileStatusText.textContent = enabled ? "未连接 · 预览中" : "已暂停";
     plateDot.className = "dot " + (enabled ? "sky" : "pause");
     plateProto.textContent = "预览模式";
-    cardHeading.textContent = "自动分配《星布谷地》全部 24 项操作";
-    cardCopy.textContent = "右侧点选任意功能即可在手柄上按单键或组合键（如按住 L1/LB + 十字键）重新绑定并保存；DualSense 触控板支持四向快捷手势与按下切换分半鼠标模式。";
+    cardHeading.textContent = "自动分配《星布谷地》全部 30 项操作";
+    cardCopy.textContent = "右侧点选任意功能即可在手柄上按单键或组合键（如按住 L1/LB + 十字键）重新绑定并保存；DualSense 触控板支持四向快捷手势，按下切换分半鼠标模式时自动显现游戏光标。";
     quickText.textContent = "立即重新扫描原生 HID / XInput 手柄";
     quickHint.textContent = "支持 USB 与蓝牙直连";
   }
 
-  document.getElementById("focusState").textContent = state.foreground ? "游戏中" : (state.game_running ? "后台运行" : "未启动");
+  document.getElementById("focusState").textContent = state.foreground ? "游戏中" : (state.game_running ? "后台 · 映射暂停" : "未启动");
   const diagGame = document.getElementById("diagGame");
   diagGame.textContent = state.foreground ? "前台中" : (state.game_running ? "已运行(后台)" : "未检测到");
   diagGame.className = state.foreground ? "ok" : "";
+  diagGame.title = `前台进程: ${state.fg_exe || "未知"} | 标题: ${state.fg_title || "未知"} | 窗口类: ${state.fg_class || "未知"}`;
+  const diagFrames = document.getElementById("diagFrames");
+  if(diagFrames){
+    if(!device){
+      diagFrames.textContent = "等待设备"; diagFrames.className = "";
+    } else if(state.data_ok === false){
+      diagFrames.textContent = "0 帧 · 无输入"; diagFrames.className = "warn";
+    } else if(device.transport === "xinput" || device.transport === "winmm"){
+      diagFrames.textContent = state.activity ? `槽位活跃 · ${state.activity} 次变化` : "槽位在线 · 等待输入";
+      diagFrames.className = state.activity ? "ok" : "";
+    } else {
+      diagFrames.textContent = `${state.frames || 0} 帧${state.last_report_id ? " · " + state.last_report_id : ""}`;
+      diagFrames.className = "ok";
+    }
+  }
+  const diagMode = document.getElementById("diagReportMode");
+  if(diagMode){
+    const m = state.report_mode || (device && device.report_mode) || "";
+    const modeLabels = {"usb-full":"USB 完整 (0x01)", "bt-full":"蓝牙完整 (0x31)", "bt-simple":"蓝牙简化 (0x01)"};
+    if(!device){ diagMode.textContent = "—"; diagMode.className = ""; }
+    else if(m === "bt-simple"){ diagMode.textContent = "蓝牙简化 · 已尝试恢复"; diagMode.className = "warn"; }
+    else if(m){ diagMode.textContent = modeLabels[m] || m; diagMode.className = "ok"; }
+    else { diagMode.textContent = "未识别"; diagMode.className = ""; }
+  }
+  const diagBuild = document.getElementById("diagBuild");
+  if(diagBuild) diagBuild.textContent = state.build_id || "—";
   const diagAdmin = document.getElementById("diagAdmin");
   diagAdmin.textContent = state.is_admin ? "管理员模式" : "普通权限";
   diagAdmin.className = state.is_admin ? "ok" : (state.game_elevated ? "warn" : "");
   const diagSend = document.getElementById("diagSend");
   if(uipiBlocked){ diagSend.textContent = "被 UIPI 拦截"; diagSend.className = "warn"; }
   else if(config.target_any_window){ diagSend.textContent = "全窗口测试中"; diagSend.className = "ok"; }
-  else { diagSend.textContent = state.foreground ? "正常送达" : "等待游戏焦点"; diagSend.className = state.foreground ? "ok" : ""; }
+  else { diagSend.textContent = state.foreground ? "正常送达" : "已暂停 · 等待游戏焦点"; diagSend.className = state.foreground ? "ok" : "warn"; }
+
+  const focusWarn = document.getElementById("focusWarn");
+  if(focusWarn){
+    const anyWin = !!(state.config && state.config.target_any_window);
+    const noticeFresh = !!(state.notice && (Date.now() / 1000 - (state.notice_at || 0)) < 8);
+    let title = "", text = "";
+    if(location.hash === "#old-build"){
+      title = "后台仍在运行旧版本 PetitPad";
+      text = "检测到本地服务不是当前版本：为避免两个实例抢同一手柄，界面已复用旧服务。请在任务管理器结束所有 PetitPad 进程后重新启动，否则修复不会生效。";
+    } else if(location.hash === "#port-conflict"){
+      title = "端口被占用，已自动改用其它端口";
+      text = "8765 被其它程序或残留的 PetitPad 占用，本界面现使用端口 " + (location.port || "8765") +
+             "。建议在任务管理器结束旧的 PetitPad 进程，避免两个实例同时读取手柄。";
+    } else if(noticeFresh){
+      title = "已自动切换手柄通道";
+      text = state.notice;
+    } else if(!enabled){
+      // F8 暂停已有明显指示，不重复提示
+    } else if(device && (state.report_mode || device.report_mode) === "bt-simple"){
+      title = "蓝牙 DualSense 回落到简化报告";
+      text = "手柄从完整的 0x31 报文回落到 0x01 简化报文：旧版会把按钮字节读错，表现就是「玩一会儿只剩左摇杆还能动」。本版已能正确解析简化报文，并会自动请求恢复完整模式、定期发送零强度保活包（不产生任何震动）。若按键仍不灵，请改用 USB 线连接，或在左侧设备列表点「重新扫描」。";
+    } else if(device && state.data_ok === false){
+      title = "手柄已识别，但没有读到任何输入帧";
+      text = zeroFrameHint(device, state);
+    } else if(!anyWin && !state.game_running){
+      title = "等待《星布谷地》启动";
+      text = "尚未检测到游戏窗口，手柄输入暂不发送。启动游戏后点回游戏窗口即可继续。";
+    } else if(!anyWin && !state.foreground){
+      title = "映射已暂停：游戏窗口不在前台";
+      text = "输入只会发给当前前台窗口。点回《星布谷地》游戏窗口即可继续；把控制面板留在前台时，左摇杆和按键都不会生效——这是系统输入机制限制，不是手柄断连。";
+    }
+    focusWarn.hidden = !text;
+    if(text){
+      document.getElementById("focusWarnTitle").textContent = title;
+      document.getElementById("focusWarnText").textContent = text;
+    }
+  }
 
   document.getElementById("power").setAttribute("aria-pressed", String(enabled));
   document.getElementById("power").classList.toggle("paused", !enabled);
@@ -1930,6 +2162,8 @@ function applyState(state){
   document.getElementById("powerText").textContent = enabled ? "已启用" : "已暂停";
 
   if(window.AndroidPad){
+    const androidWarn = document.getElementById("focusWarn");
+    if(androidWarn) androidWarn.hidden = true;
     document.getElementById("stampText").textContent = "PetitPad Android · 原生蓝牙/USB 手柄 + 触控映射 · 60 Hz";
     document.getElementById("focusState").textContent = state.android_a11y ? "服务运行中" : "待开启服务";
     diagGame.textContent = state.android_a11y ? "跨应用监听中" : "待开启无障碍";
@@ -2093,15 +2327,28 @@ function pollWebGamepad(){
   });
 }
 
+let pollFails = 0;
+function showServiceDown(){
+  const warn = document.getElementById("focusWarn");
+  if(!warn) return;
+  warn.hidden = false;
+  document.getElementById("focusWarnTitle").textContent = "后台服务已断开";
+  document.getElementById("focusWarnText").textContent =
+    "无法连接本地服务 127.0.0.1:" + (location.port || "8765") +
+    "。请重新运行 PetitPad.exe；若刚升级覆盖过，先在任务管理器结束残留的旧进程，避免两个实例抢占端口和手柄。";
+}
 async function poll(){
   try{
     const res = await fetch("/api/state", {cache: "no-store"});
     if(res.ok){
+      pollFails = 0;
       const data = await res.json();
       if(data.device || !(lastState && lastState.device && lastState.device.transport === "web")) applyState(data);
       return;
     }
   }catch(err){}
+  pollFails++;
+  if(pollFails >= 3){ showServiceDown(); return; }
   pollWebGamepad();
 }
 

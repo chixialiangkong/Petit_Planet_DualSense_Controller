@@ -112,6 +112,18 @@ class Device:
     vendor: str = ""
     domestic: bool = False
     serial: str = ""
+    # HID 报告描述符声明的输入报告长度：蓝牙 DualSense 为 78B、USB 为 64B，
+    # 用于在 0x01 帧上区分「蓝牙简化报告」与「USB 完整报告」。
+    input_len: int = 0
+    # 诊断字段：设备被枚举到 ≠ 读到有效数据帧。Steam 虚拟 XInput 槽位、
+    # 蓝牙 Switch Pro 报文格式不符、Switch 2 Pro 私有协议都会造成「已连接但全零」。
+    data_ok: bool = True
+    frames: int = 0
+    last_report_id: str = ""
+    activity: int = 0
+    # 当前报告模式：usb-full / bt-full / bt-simple / ""（未知）。
+    # bt-simple 是「玩一会儿只剩左摇杆」的根因，需要单独显示并主动恢复。
+    report_mode: str = ""
 
     @property
     def device_id(self) -> str:
@@ -146,6 +158,11 @@ class Device:
             "connected": self.connected,
             "battery": self.battery,
             "native_hid": self.native_hid,
+            "data_ok": self.data_ok,
+            "frames": self.frames,
+            "last_report_id": self.last_report_id,
+            "activity": self.activity,
+            "report_mode": self.report_mode,
         }
 
 
@@ -168,6 +185,12 @@ class Reading:
     touch_y: float = 0.0
     touch_id: int = 0
     touch2_active: bool = False
+    # 诊断字段：connected 只表示句柄/槽位在线，data_ok 表示真的解析到了输入帧。
+    data_ok: bool = True
+    frames: int = 0
+    last_report_id: str = ""
+    activity: int = 0
+    report_mode: str = ""
 
     def down(self, button: Button) -> bool:
         return button in self.pressed
@@ -189,4 +212,9 @@ class Reading:
                 "click": Button.TOUCHPAD in self.pressed,
                 "two_fingers": self.touch2_active,
             },
+            "data_ok": self.data_ok,
+            "frames": self.frames,
+            "last_report_id": self.last_report_id,
+            "activity": self.activity,
+            "report_mode": self.report_mode,
         }

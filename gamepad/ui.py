@@ -5,8 +5,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 import threading
+import time
+import traceback
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -23,6 +28,36 @@ def _resolve_ui_dir() -> Path:
 
 
 UI_DIR = _resolve_ui_dir()
+
+
+@lru_cache(maxsize=1)
+def build_fingerprint() -> str:
+    """构建指纹：让界面和探活端点能确认用户拿到的是哪一版程序。
+
+    打包后取 exe 内容的短哈希（重新打包即变化，可识别「下到旧附件」），
+    源码运行显示 src-<版本号>。
+    """
+    if not getattr(sys, "frozen", False):
+        from . import __version__
+        return f"src-{__version__}"
+    try:
+        import hashlib
+        digest = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()[:10]
+        return f"exe-{digest}"
+    except OSError:
+        return "exe-unknown"
+
+
+def _log_exception(exc: BaseException) -> None:
+    """windowed 打包没有控制台，服务端异常必须落盘，否则用户只看到空白页却查不到原因。"""
+    try:
+        base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "PetitPad"
+        base.mkdir(parents=True, exist_ok=True)
+        with (base / "error.log").open("a", encoding="utf-8") as fh:
+            fh.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {type(exc).__name__}: {exc}\n")
+            traceback.print_exc(file=fh)
+    except Exception:
+        pass
 
 
 def safe_json_for_script(payload: object) -> str:
@@ -46,14 +81,30 @@ class _RequestError(Exception):
 
 class _Handler(BaseHTTPRequestHandler):
     hub = None
+    # 界面每 60ms 轮询一次 /api/state。HTTP/1.1 keep-alive 让浏览器复用连接，
+    # 避免每秒新建十余个线程和 socket（Windows 上容易触发 TIME_WAIT 与瞬时空响应）。
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, *args) -> None:  # 静默
         return
 
     def handle_one_request(self) -> None:
-        # 每个请求独立记账：请求体是否已被读取。
+        # 每个请求独立记账：请求体是否已被读取、响应头是否已发出。
         self._body_consumed = False
-        super().handle_one_request()
+        self._responded = False
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            # 客户端提前断开，无法也无需再回包。
+            self.close_connection = True
+        except Exception as exc:  # noqa: BLE001 - 必须兜住所有异常，否则连接零字节关闭
+            _log_exception(exc)
+            self.close_connection = True
+            if not self._responded:
+                try:
+                    self._json({"ok": False, "error": "internal error"}, code=500)
+                except Exception:
+                    pass
 
     def _drain_body(self) -> None:
         """响应前排空未读请求体。
@@ -110,13 +161,23 @@ class _Handler(BaseHTTPRequestHandler):
             f"127.0.0.1:{port}",
             f"localhost:{port}",
             f"[::1]:{port}",
+            # 请求能到达本服务端口就说明端口正确。部分浏览器/代理会省略端口，
+            # 或把 Host 写成 localhost，这类情况不应被 403 挡在门外。
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
         }
-        if port == 80:
-            hosts.update({"127.0.0.1", "localhost", "[::1]"})
         return hosts
 
     def _allowed_origins(self) -> set[str]:
-        return {f"http://{host}" for host in self._allowed_hosts()}
+        # Origin/Referer 保持严格：只接受带真实端口的同源值，
+        # 不因 Host 头放宽而削弱跨站请求的防护。
+        port = self.server.server_address[1]
+        return {
+            f"http://127.0.0.1:{port}",
+            f"http://localhost:{port}",
+            f"http://[::1]:{port}",
+        }
 
     def _check_host(self) -> bool:
         raw_host = (self.headers.get("Host") or "").strip().lower()
@@ -152,6 +213,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _write(self, code: int, body: bytes, content_type: str) -> None:
         self._drain_body()  # 必须在写响应头之前，否则 RST 会先于响应到达
         self.send_response(code)
+        self._responded = True
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -204,6 +266,10 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._check_host():
             return
         path = self.path.split("?", 1)[0]
+        if path == "/api/health":
+            # 不依赖 Hub/Daemon：供单实例探活，绝不因设备状态异常而失败。
+            self._json({"ok": True, "service": "petitpad", "build_id": build_fingerprint()})
+            return
         if path == "/api/state":
             self._json(self.hub.snapshot())
             return
@@ -360,9 +426,34 @@ class _Handler(BaseHTTPRequestHandler):
         self._write(404, b"not found", "text/plain; charset=utf-8")
 
 
+class _LocalHTTPServer(ThreadingHTTPServer):
+    # Windows 上 SO_REUSEADDR 允许多个进程绑同一 127.0.0.1:port，
+    # 会造成「旧僵死进程抢走连接、页面得到空响应」。关闭它让端口独占。
+    allow_reuse_address = False
+    daemon_threads = True
+    request_queue_size = 32
+
+
 def serve(hub, port: int = 8765) -> ThreadingHTTPServer:
+    """启动本地界面服务；端口被占用时自动向后寻找可用端口。
+
+    返回 server，实际端口用 ``server.server_address[1]`` 读取（port=0 时由系统分配）。
+    """
     handler = type("Handler", (_Handler,), {"hub": hub})
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    candidates = [port] if port == 0 else [port, *(port + i for i in range(1, 9))]
+    last_error: OSError | None = None
+    server = None
+    for candidate in candidates:
+        try:
+            server = _LocalHTTPServer(("127.0.0.1", candidate), handler)
+            break
+        except OSError as exc:
+            last_error = exc
+            if port == 0:
+                raise
+    if server is None:
+        raise last_error or OSError("failed to bind local UI port")
+
     thread = threading.Thread(target=server.serve_forever, name="petitpad-ui", daemon=True)
     thread.start()
     return server

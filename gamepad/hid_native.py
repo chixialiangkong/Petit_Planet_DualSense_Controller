@@ -33,6 +33,11 @@ WAIT_OBJECT_0 = 0x00000000
 WAIT_TIMEOUT = 0x00000102
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
+# 最后一帧有效输入的有效期（秒）。超过它仍未解析出新报文，就把按键/摇杆
+# 恢复为安全中立状态，避免无效报文或读帧停滞时旧按键被无限期保留（H2）。
+# 0.75s 足以容忍蓝牙偶发丢帧 / 手柄省电抖动，又不至于让失效输入长时间卡住。
+HID_INPUT_STALE_SECONDS = 0.75
+
 
 class OVERLAPPED(ctypes.Structure):
     _fields_ = [
@@ -164,15 +169,66 @@ def supports_native_hid(vid: int, pid: int) -> bool:
     return False
 
 
-def parse_dualsense_report(data: bytes, *, name: str = "DualSense 无线控制器") -> tuple[Reading, int | None] | None:
-    """解析 Sony DualSense USB (0x01) 或蓝牙 (0x31 / 短 0x01) 输入报文。
+# DualSense 输入报告模式。bt-simple 是「玩一会儿后按键全失效、只剩左摇杆」的根因：
+# 蓝牙链路回落到 0x01 简化报告，而 Windows 仍按 78B 缓冲返回、尾部补零，
+# 旧代码把 0x01 一律当 USB 64B 完整报告解析，摇杆偏移恰好一致、按钮却全错位。
+REPORT_MODE_USB_FULL = "usb-full"
+REPORT_MODE_BT_FULL = "bt-full"
+REPORT_MODE_BT_SIMPLE = "bt-simple"
 
-    返回 (Reading, battery_percent_or_None)。
+# 链路保活与主动恢复的节流：保活包是**零强度** output report，不产生任何震动。
+KEEPALIVE_INTERVAL = 8.0
+RECOVERY_COOLDOWN = 2.0
+
+
+def bt_simple_hint(data: bytes) -> bool | None:
+    """从 0x01 帧内容推断是否为蓝牙简化报告；无法判断返回 None。
+
+    USB 完整报告尾部有触控板状态与电量字节：无触摸时 data[33] 的 bit7 恒为 1，
+    data[53] 的电量/状态字节也几乎不可能为 0。蓝牙简化报告只有前 10 字节有效，
+    Windows 按报告描述符的最大长度补齐后尾部整段为 0 —— 这与「长度」无关，
+    是内容特征，因此可以在纯解析函数里兜底判定。
+    """
+    if len(data) < 12 or data[0] != 0x01:
+        return None
+    checked = False
+    if len(data) >= 41:
+        checked = True
+        if any(b != 0 for b in data[33:41]):
+            return False
+    if len(data) > 53:
+        checked = True
+        if data[53] != 0:
+            return False
+    return True if checked else None
+
+
+def parse_dualsense_report(
+    data: bytes, *, name: str = "DualSense 无线控制器", bt_simple: bool | None = None
+) -> tuple[Reading, int | None] | None:
+    """解析 DualSense 输入报文，返回 (Reading, battery_percent_or_None)。
+
+    USB 与蓝牙**共用 report id 0x01 但字节布局完全不同**，且蓝牙还有两种模式：
+
+    ============  ======  =========  ==========  ==========  =============
+    模式          长度    摇杆       按钮        扳机        其它
+    ============  ======  =========  ==========  ==========  =============
+    USB 0x01      64B     [1..4]     [8..10]     [5..6]      触控板/电量
+    BT 0x31 完整  78B     [2..5]     [9..11]     [6..7]      触控板/电量
+    BT 0x01 简化  78B     [1..4]     [5..7]      [8..9]      无
+    ============  ======  =========  ==========  ==========  =============
+
+    Windows HID 的 ReadFile 按报告描述符声明的最大长度返回（蓝牙 78 字节），
+    尾部补零，因此「BT 0x01 简化」和「USB 0x01」都满足 len(data) >= 12，
+    **不能靠长度区分**。判定优先级：调用方显式 bt_simple（依据报告历史 /
+    InputReportByteLength / 设备路径）> 报文内容启发式（尾部整段补零）>
+    短包保守回退。解析结果会在 Reading.report_mode 标出模式，供界面诊断。
     """
     if len(data) < 10:
         return None
     report_id = data[0]
     battery: int | None = None
+    report_mode = ""
 
     touch_active = False
     touch_x = 0.0
@@ -180,8 +236,28 @@ def parse_dualsense_report(data: bytes, *, name: str = "DualSense 无线控制�
     touch_id = 0
     touch2_active = False
 
-    if report_id == 0x01 and len(data) >= 12:
+    # 蓝牙简化报告：显式指定，或用内容启发式（0x01 且尾部补零），
+    # 或短包（旧蓝牙 basic report，仅 10 字节有效）。
+    # 摇杆偏移与 USB 一致，但按钮/扳机整体互换 —— 误判会让按键全失效而摇杆还能动。
+    if bt_simple is None and report_id == 0x01:
+        bt_simple = bt_simple_hint(data)
+    is_bt_simple = report_id == 0x01 and (
+        bt_simple is True or (bt_simple is None and len(data) < 12)
+    )
+
+    if is_bt_simple:
+        report_mode = REPORT_MODE_BT_SIMPLE
+        lx = _norm_u8_axis(data[1])
+        ly = _norm_u8_axis(data[2], invert_y=True)
+        rx = _norm_u8_axis(data[3])
+        ry = _norm_u8_axis(data[4], invert_y=True)
+        b0, b1, b2 = data[5], data[6], data[7]
+        l2 = data[8] / 255.0
+        r2 = data[9] / 255.0
+        # 简化报告不含触控板 / 电量数据，尾部补零绝不能当触控点解析。
+    elif report_id == 0x01 and len(data) >= 12 and bt_simple is not True:
         # USB 64-byte full report
+        report_mode = REPORT_MODE_USB_FULL
         lx = _norm_u8_axis(data[1])
         ly = _norm_u8_axis(data[2], invert_y=True)
         rx = _norm_u8_axis(data[3])
@@ -201,6 +277,7 @@ def parse_dualsense_report(data: bytes, *, name: str = "DualSense 无线控制�
             battery = min(100, (data[53] & 0x0F) * 10 + 5)
     elif report_id == 0x31 and len(data) >= 12:
         # Bluetooth 78-byte full report (payload starts at byte 2)
+        report_mode = REPORT_MODE_BT_FULL
         lx = _norm_u8_axis(data[2])
         ly = _norm_u8_axis(data[3], invert_y=True)
         rx = _norm_u8_axis(data[4])
@@ -218,15 +295,6 @@ def parse_dualsense_report(data: bytes, *, name: str = "DualSense 无线控制�
             touch2_active = (data[38] & 0x80) == 0
         if len(data) > 54:
             battery = min(100, (data[54] & 0x0F) * 10 + 5)
-    elif report_id == 0x01:
-        # Bluetooth 10-byte basic fallback report (before 0x05 feature read)
-        lx = _norm_u8_axis(data[1])
-        ly = _norm_u8_axis(data[2], invert_y=True)
-        rx = _norm_u8_axis(data[3])
-        ry = _norm_u8_axis(data[4], invert_y=True)
-        b0, b1, b2 = data[5], data[6], data[7]
-        l2 = data[8] / 255.0
-        r2 = data[9] / 255.0
     else:
         return None
 
@@ -281,6 +349,7 @@ def parse_dualsense_report(data: bytes, *, name: str = "DualSense 无线控制�
             touch_y=touch_y,
             touch_id=touch_id,
             touch2_active=touch2_active,
+            report_mode=report_mode,
         ),
         battery,
     )
@@ -508,10 +577,18 @@ def parse_switch_pro_report(data: bytes, *, name: str = "Switch Pro 控制器") 
     return None
 
 
-def parse_hid_report(vid: int, pid: int, data: bytes, *, name: str = "") -> tuple[Reading, int | None] | None:
-    """按 VID/PID 分发到对应厂商原生 HID 解析器。"""
+def parse_hid_report(
+    vid: int, pid: int, data: bytes, *, name: str = "", bt_simple: bool | None = None
+) -> tuple[Reading, int | None] | None:
+    """按 VID/PID 分发到对应厂商原生 HID 解析器。
+
+    bt_simple 只对 DualSense 有意义：由读取器依据设备路径 / 最近报告 id
+    判定当前 0x01 帧是蓝牙简化报告还是 USB 完整报告（两者布局不同）。
+    """
     if vid == SONY_VID and pid in DUALSENSE_PIDS:
-        return parse_dualsense_report(data, name=name or "DualSense 无线控制器")
+        return parse_dualsense_report(
+            data, name=name or "DualSense 无线控制器", bt_simple=bt_simple
+        )
     if vid == SONY_VID and pid in DUALSHOCK4_PIDS:
         return parse_dualshock4_report(data, name=name or "DualShock 4 无线控制器")
     if vid == NINTENDO_VID and pid in SWITCH_PRO_PIDS:
@@ -529,6 +606,7 @@ class NativeHidReader:
         pid: int,
         name: str,
         *,
+        input_len: int = 0,
         kernel32=None,
         hid=None,
         get_last_error=None,
@@ -550,9 +628,31 @@ class NativeHidReader:
         self._handle = None
         self._thread: threading.Thread | None = None
         self._pkt_counter = 0
+        # 数据帧诊断：句柄打开成功只说明设备在线，能否读到可解析的报文是另一回事。
+        self.frames_received = 0
+        self.last_report_id = 0
+        self.unsupported_reports: dict[int, int] = {}
+        # 最后一帧有效输入的时间戳（单调时钟）。read() 据此判断状态是否过期。
+        self._last_valid_at = 0.0
+        # DualSense 报告模式跟踪。蓝牙 input_len=78B、USB=64B；一旦见过 0x31
+        # 完整报告，后续 0x01 就一定是「回落」到简化报告，不会再是 USB 布局。
+        self.input_len = int(input_len or 0)
+        self.report_mode = ""
+        self.recovery_attempts = 0
+        self.keepalives_sent = 0
+        self._seen_bt_full = False
+        self._last_recovery_at = 0.0
+        self._last_keepalive_at = 0.0
+        self._bluetooth_path = any(
+            token in path.lower() for token in ("bth", "bluetooth", "bthport")
+        )
         self._kernel32 = kernel32
         self._hid = hid
         self._get_last_error = get_last_error or ctypes.get_last_error
+
+    @property
+    def _is_dualsense(self) -> bool:
+        return self.vid == SONY_VID and self.pid in DUALSENSE_PIDS
 
     def _k32(self):
         return self._kernel32 if self._kernel32 is not None else _get_kernel32()
@@ -606,6 +706,19 @@ class NativeHidReader:
             self._handle = handle
             self._closing = False
         self._stop.clear()
+        # 重连后重新计数，避免沿用上一次连接的帧数掩盖「这次一帧都没读到」。
+        with self._lock:
+            self.frames_received = 0
+            self.last_report_id = 0
+            self.unsupported_reports.clear()
+            self._last_valid_at = 0.0
+            self._reading = Reading(connected=False, name=self.name)
+            self.report_mode = ""
+            self.recovery_attempts = 0
+            self.keepalives_sent = 0
+            self._seen_bt_full = False
+            self._last_recovery_at = 0.0
+            self._last_keepalive_at = 0.0
         self.connected = True
         self._init_device(handle)
         self._thread = threading.Thread(
@@ -614,20 +727,36 @@ class NativeHidReader:
         self._thread.start()
         return True
 
+    def _request_full_report(self, handle) -> bool:
+        """读一次 Feature Report 0x05，触发蓝牙 DualSense 切回完整 0x31 报文。
+
+        这是纯 HID 标准读取，不写入任何马达/扳机状态；回落时重复请求即可，
+        不需要重新打开句柄。返回值只表示 Win32 调用是否成功（部分蓝牙栈会
+        返回失败但设备仍已切换，故调用方不据此判定结果）。
+        """
+        hid = self._hid_dll()
+        if hid is None or handle in (None, 0, INVALID_HANDLE_VALUE):
+            return False
+        try:
+            buf = ctypes.create_string_buffer(41)
+            buf[0] = b"\x05"
+            return bool(hid.HidD_GetFeature(handle, buf, len(buf)))
+        except OSError:
+            return False
+
     def _init_device(self, handle) -> None:
         """按设备协议做轻量级标准初始化（无副作用）。"""
         try:
-            hid = self._hid_dll()
-            if self.vid == SONY_VID and self.pid in DUALSENSE_PIDS and hid is not None:
-                # 读一次 Feature Report 0x05 可触发蓝牙 DualSense 切到完整 0x31 报文
-                buf = ctypes.create_string_buffer(41)
-                buf[0] = b"\x05"
-                hid.HidD_GetFeature(handle, buf, len(buf))
+            if self._is_dualsense:
+                self._request_full_report(handle)
             elif self.vid == NINTENDO_VID and self.pid in SWITCH_PRO_PIDS:
-                # USB Switch Pro 握手并切到标准 0x30 报文，蓝牙忽略写失败即可
-                self._write_raw(handle, bytes([0x80, 0x02]))
+                # USB Switch Pro 握手并切到标准 0x30 报文，蓝牙忽略写失败即可。
+                # 部分 Windows HID 驱动要求写入缓冲不小于 OutputReportByteLength，
+                # 短包会被静默丢弃导致设备一直停在 0x3F / 非标准报告上，
+                # 因此短包失败后再补一次 64 字节对齐包。
+                self._write_switch_cmd(handle, bytes([0x80, 0x02]))
                 time.sleep(0.02)
-                self._write_raw(handle, bytes([0x80, 0x04]))
+                self._write_switch_cmd(handle, bytes([0x80, 0x04]))
                 time.sleep(0.02)
                 pkt = bytearray(64)
                 pkt[0] = 0x01
@@ -685,6 +814,14 @@ class NativeHidReader:
                 kernel32.CloseHandle(event)
         except OSError:
             return False
+
+    def _write_switch_cmd(self, handle, payload: bytes) -> bool:
+        """Switch Pro 握手：先按协议短包，失败再补 64 字节对齐包。"""
+        if self._write_raw(handle, payload):
+            return True
+        padded = bytearray(64)
+        padded[: len(payload)] = payload
+        return self._write_raw(handle, bytes(padded))
 
     def rumble(self, strength: float = 0.45, duration: float = 0.22) -> bool:
         """向 DualSense USB 发送一次轻柔震动脉冲。"""
@@ -809,6 +946,106 @@ class NativeHidReader:
             return build_bt_report(usb_report[1:48])
         return usb_report
 
+    def _bt_simple_expected(self, rid: int) -> bool | None:
+        """告诉解析器当前 0x01 帧是否应按蓝牙简化报告解析。
+
+        True  = 明确是蓝牙回落（见过 0x31 / 78B 输入报告长度 / 蓝牙设备路径）
+        None  = 交给解析器的内容启发式（USB 完整报告会判为 False）
+        """
+        if rid != 0x01 or not self._is_dualsense:
+            return None
+        if self._seen_bt_full or self.input_len > 64 or self._bluetooth_path:
+            return True
+        return None
+
+    def _recover_full_report(self) -> None:
+        """检测到蓝牙简化报告时节流地重新请求完整 0x31 模式。"""
+        now = time.monotonic()
+        if self._last_recovery_at and now - self._last_recovery_at < RECOVERY_COOLDOWN:
+            return
+        self._last_recovery_at = now
+        self.recovery_attempts += 1
+        handle = self._acquire_handle()
+        if handle is None:
+            return
+        try:
+            self._request_full_report(handle)
+        finally:
+            self._release_handle()
+
+    def _maybe_keepalive(self) -> None:
+        """蓝牙 DualSense 周期性零强度保活，减少链路回落到 0x01 简化报告。
+
+        发送的是 build_usb_report(0.0, trigger_strength=0.0)：flags=0、马达=0、
+        自适应扳机块为 disengage(0x05)，**不含任何震动或阻力**，与已停用的
+        自动触觉反馈无关。仅用于让 HID 输出通道保持活跃，USB 设备不发送。
+        """
+        if not self._is_dualsense or self.transport != "hid-bt":
+            return
+        now = time.monotonic()
+        if self._last_keepalive_at and now - self._last_keepalive_at < KEEPALIVE_INTERVAL:
+            return
+        self._last_keepalive_at = now
+        handle = self._acquire_handle()
+        if handle is None:
+            return
+        try:
+            from .haptics import build_usb_report
+
+            off = build_usb_report(0.0, trigger_strength=0.0)
+            if self._write_raw(handle, self._to_output_bytes(off)):
+                self.keepalives_sent += 1
+        finally:
+            self._release_handle()
+
+    def _handle_frame(self, raw: bytes) -> None:
+        """处理一帧原生 HID 输入（同步；供 _loop 与回归测试共用）。"""
+        if not raw:
+            return
+        rid = int(raw[0])
+        parsed = parse_hid_report(
+            self.vid,
+            self.pid,
+            raw,
+            name=self.name,
+            bt_simple=self._bt_simple_expected(rid),
+        )
+        recover = False
+        with self._lock:
+            if parsed is not None:
+                reading, battery = parsed
+                mode = reading.report_mode or ""
+                if rid in (0x31, 0x11):
+                    self.transport = "hid-bt"
+                    self._seen_bt_full = True
+                elif rid == 0x01:
+                    # 蓝牙简化模式同样要按 hid-bt 发 output report，否则
+                    # 少了 0x31 头与 CRC32，保活 / 恢复包设备根本不认。
+                    self.transport = "hid-bt" if mode == REPORT_MODE_BT_SIMPLE else "hid-usb"
+                elif rid == 0x30:
+                    self.transport = "hid-usb"
+                self.frames_received += 1
+                self.last_report_id = rid
+                reading.data_ok = True
+                reading.frames = self.frames_received
+                reading.last_report_id = f"0x{rid:02X}"
+                if mode:
+                    self.report_mode = mode
+                reading.report_mode = self.report_mode
+                self._reading = reading
+                # 记录有效帧时刻：read() 用它在输入停滞时释放旧按键（H2）。
+                self._last_valid_at = time.monotonic()
+                if battery is not None:
+                    self.battery = battery
+                recover = mode == REPORT_MODE_BT_SIMPLE and self._is_dualsense
+            else:
+                # 设备在线但报告格式不被解析（蓝牙 Pro / 新型号协议），
+                # 记下报文 ID，界面可直接告诉用户「卡在哪一帧」。
+                self.last_report_id = rid
+                self.unsupported_reports[rid] = self.unsupported_reports.get(rid, 0) + 1
+        if recover:
+            self._recover_full_report()
+
     def _loop(self) -> None:
         kernel32 = self._k32()
         if kernel32 is None:
@@ -821,6 +1058,7 @@ class NativeHidReader:
         buf = ctypes.create_string_buffer(128)
         try:
             while not self._stop.is_set():
+                self._maybe_keepalive()
                 handle = self._acquire_handle()
                 if handle is None:
                     break
@@ -870,24 +1108,49 @@ class NativeHidReader:
                 finally:
                     self._release_handle()
 
-                parsed = parse_hid_report(self.vid, self.pid, raw, name=self.name)
-                if parsed is not None:
-                    reading, battery = parsed
-                    if raw[0] in (0x31, 0x11):
-                        self.transport = "hid-bt"
-                    elif raw[0] in (0x01, 0x30):
-                        self.transport = "hid-usb"
-                    with self._lock:
-                        self._reading = reading
-                        if battery is not None:
-                            self.battery = battery
+                self._handle_frame(raw)
         finally:
             kernel32.CloseHandle(event)
+
+    def _kind(self):
+        if self.vid == SONY_VID:
+            return Kind.PLAYSTATION
+        if self.vid == NINTENDO_VID:
+            return Kind.SWITCH
+        return Kind.GENERIC
+
+    def _neutral_reading(self, *, frames: int) -> Reading:
+        """构造安全中立帧：保持设备在线，但无任何按键 / 轴输入。
+
+        用于在「句柄在线但输入已过期或未解析出任何帧」时替代最后一份有效状态，
+        避免旧按键被无限期保留造成持续移动 / 卡键（H2）。connected 保持 True
+        是为了不让 daemon 误判断连而整帧丢弃；data_ok=False 让诊断如实反映。
+        """
+        return Reading(
+            connected=True,
+            data_ok=False,
+            frames=frames,
+            last_report_id=f"0x{self.last_report_id:02X}" if self.last_report_id else "",
+            name=self.name,
+            kind=self._kind(),
+            report_mode=self.report_mode,
+        )
 
     def read(self) -> Reading:
         with self._lock:
             if not self.connected:
                 return Reading(connected=False)
+            if self.frames_received == 0:
+                # 句柄在线但一帧都没解析出来，不能再报「断连」：daemon 会因
+                # connected=False 整帧丢弃输入并清空状态，形成永久静默。
+                return self._neutral_reading(frames=0)
+            # 有过有效帧，但距最后一帧已超过有效期 → 旧按键/摇杆必须释放。
+            stale = (
+                self._last_valid_at > 0.0
+                and time.monotonic() - self._last_valid_at >= HID_INPUT_STALE_SECONDS
+            )
+            if stale:
+                return self._neutral_reading(frames=self.frames_received)
             return self._reading
 
     def close(self) -> None:

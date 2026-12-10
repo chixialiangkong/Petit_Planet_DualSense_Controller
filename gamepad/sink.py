@@ -32,14 +32,31 @@ MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
 WHEEL_DELTA = 120
 
+# 虚拟桌面（可含多显示器）物理像素范围。
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
 TOKEN_ELEVATION_CLASS = 20
 
-GAME_EXE_NAMES = frozenset({"petitplanet.exe", "xingbugudi.exe"})
+GAME_EXE_NAMES = frozenset({"petitplanet.exe", "xingbugudi.exe", "petit planet.exe"})
 GAME_TITLE_TOKENS = ("星布谷地", "petitplanet", "petit planet")
+# Unity 默认窗口类，仅用于诊断展示（fg_class）。**不作为游戏身份判据**：
+# 任何 Unity 游戏都可能是 UnityWndClass / UnityContainerWndClass，仅凭类名
+# 会把无关 Unity 窗口误判为目标并向其注入键鼠（H1 缺陷）。身份只能由
+# 进程名或窗口标题这类能区分具体游戏的信息确认。
+GAME_CLASS_NAMES = frozenset({"unitywndclass", "unitycontainerwndclass"})
 
-# 完整覆盖《星布谷地》全部 24 项键鼠布局的虚拟键码
+# 一旦通过强判据（进程名 / 标题）确认过游戏窗口，后续帧用句柄直接比较。
+# 反作弊对进程名的拒绝是间歇性的，缓存可以避免映射在「读到 / 读不到」间抖动；
+# 缓存命中时会复核身份，读到明确不匹配的进程/标题即失效（防句柄复用误投）。
+_game_hwnd_cache: int = 0
+
+# 《星布谷地》键鼠布局虚拟键码：24 项原生操作 + 7 项补充键位 + 方向键（保留兼容）。
+# 补充键位来自实机截图与用户实机反馈（F2/F3/K/T/1/2/3），具体绑定由运行时 CDN 下发。
 VK = {
     "W": 0x57, "A": 0x41, "S": 0x53, "D": 0x44,
     "F": 0x46, "SPACE": 0x20, "LCTRL": 0xA2, "SHIFT": 0xA0,
@@ -47,12 +64,12 @@ VK = {
     "TAB": 0x09, "E": 0x45, "L": 0x4C, "X": 0x58,
     "C": 0x43, "M": 0x4D, "J": 0x4A, "Q": 0x51,
     "ENTER": 0x0D, "G": 0x47,
-    # 方向键（UI 光标导航），需配合 KEYEVENTF_EXTENDEDKEY 才是方向键而非小键盘数字。
+    # 7 项补充键位：F2/F3 功能键、K/T 字母键、1/2/3 数字键（种植模式）。
+    "F2": 0x71, "F3": 0x72, "K": 0x4B, "T": 0x54,
+    "1": 0x31, "2": 0x32, "3": 0x33,
+    # 方向键虚拟键码：网格导航已改为鼠标跳格，此处保留供底层兼容与用户自定义改键。
     "UP": 0x26, "DOWN": 0x28, "LEFT": 0x25, "RIGHT": 0x27,
 }
-
-# output -> 方向键虚拟键码；供菜单光标一格格导航使用
-NAV_VK = {"NAV_UP": "UP", "NAV_DOWN": "DOWN", "NAV_LEFT": "LEFT", "NAV_RIGHT": "RIGHT"}
 
 # 旧版兼容映射
 ACTION_KEYS = {
@@ -69,14 +86,35 @@ LOOK_SPEED = 1500.0
 TAP_HOLD_SECONDS = 0.048
 # 滚轮按住时的重复间隔：聊天列表 / 种地工具栏连续滚动，又不至于 120Hz 每帧一格。
 WHEEL_REPEAT_SECONDS = 0.09
-# 方向键光标导航：推一下发一次，按住每 150ms 重复一次（类似键盘长按连发）。
-NAV_REPEAT_SECONDS = 0.15
-# 方向键按下保持时长：Unity InputSystem 轮询式采样，必须跨帧保持才捕获得到
-# （同帧 keydown+keyup 会在一次 Update 内被合并，游戏读不到）。
-NAV_HOLD_SECONDS = 0.08
-# 方向键虚拟键码集合：发送时必须带 KEYEVENTF_EXTENDEDKEY，
-# 否则系统当成小键盘 8/4/6/2，游戏 UI 不认作光标导航。
+# 方向键虚拟键码集合：_key 发送时带 KEYEVENTF_EXTENDEDKEY 的通用防护，
+# 避免系统把方向键当成小键盘 8/4/6/2（网格导航已不再走键盘方向键）。
 ARROW_VKS = frozenset({VK["UP"], VK["DOWN"], VK["LEFT"], VK["RIGHT"]})
+
+# P2：SendInput 的 MOUSEINPUT.dx/dy 只能是整数像素，低速微调右摇杆时每帧位移
+# 可能不足 1px。旧逻辑用 int() 向零截断 + 余数累积，「攒满 1px 才发一次」会
+# 形成固定间隔的一格一格阶梯感。用确定性低差异相位（黄金比例共轭）把不足
+# 1px 的尾数在时间上打散；误差全部留在 carry 里，长期平均速率严格守恒。
+_DITHER_STEP = 0.6180339887498949
+
+
+def _quantize_axis(total: float, delta: float, phase: float) -> int:
+    """把浮点累积位移量化成整像素，尾数做确定性时间抖动（P2）。
+
+    * 整数部分照常发送；
+    * 不足 1px 的尾数按逐帧推进的低差异相位提前凑成 1px，把规则阶梯
+      打散成高频抖动；误差留在调用方的 carry 中，平均速率守恒；
+    * 仅当本轴有新连续输入且方向一致时允许提前凑整 —— 否则玩家松手后
+      残留尾数会自己把视角再推 1px，或产生反向脉冲。
+    """
+    if total == 0.0:
+        return 0
+    sign = 1 if total > 0 else -1
+    magnitude = abs(total)
+    whole = int(magnitude)
+    frac = magnitude - whole
+    if frac and delta != 0.0 and (total > 0) == (delta > 0) and frac >= phase:
+        whole += 1
+    return sign * whole
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -121,6 +159,17 @@ class TOKEN_ELEVATION(ctypes.Structure):
     _fields_ = [("TokenIsElevated", wintypes.DWORD)]
 
 
+class CURSORINFO(ctypes.Structure):
+    """GetCursorInfo 用的结构体；flags 第 0 位 CURSOR_SHOWING 表示系统光标可见。"""
+
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hCursor", ctypes.c_void_p),
+        ("ptScreenPos", wintypes.POINT),
+    ]
+
+
 def _user32():
     if sys.platform != "win32":
         return None
@@ -132,6 +181,74 @@ def _user32():
 
 
 USER32 = _user32()
+
+_DPI_AWARENESS_READY = False
+
+
+def enable_dpi_awareness() -> bool:
+    """让本进程以物理像素读取光标 / 窗口 / 虚拟桌面坐标。
+
+    跨电脑通用的关键：装有 125%/150% 缩放的机器，DPI-unaware 进程拿到的
+    GetCursorPos / GetClientRect / GetSystemMetrics 全是「逻辑像素」，而参考
+    截图与 SendInput 绝对定位用的是物理像素，两者混用会让格距差 1.25~1.5 倍。
+    声明 per-monitor DPI aware 后所有 Win32 坐标统一为物理像素，与基准一致。
+    进程已由 manifest 声明过时会返回失败，忽略即可（同样已是物理像素）。
+    """
+    global _DPI_AWARENESS_READY
+    if _DPI_AWARENESS_READY or sys.platform != "win32":
+        return _DPI_AWARENESS_READY
+    # Win10 1703+：PER_MONITOR_AWARE_V2 = -4
+    try:
+        if ctypes.WinDLL("user32", use_last_error=True).SetProcessDpiAwarenessContext(-4):
+            _DPI_AWARENESS_READY = True
+            return True
+    except (AttributeError, OSError):
+        pass
+    try:
+        if ctypes.WinDLL("shcore", use_last_error=True).SetProcessDpiAwareness(2) == 0:
+            _DPI_AWARENESS_READY = True
+            return True
+    except (AttributeError, OSError):
+        pass
+    try:
+        if ctypes.WinDLL("user32", use_last_error=True).SetProcessDPIAware():
+            _DPI_AWARENESS_READY = True
+    except (AttributeError, OSError):
+        pass
+    return _DPI_AWARENESS_READY
+
+
+enable_dpi_awareness()
+
+
+def virtual_desktop() -> tuple[int, int, int, int]:
+    """虚拟桌面 (left, top, width, height)，物理像素；多显示器也适用。"""
+    if USER32 is None:
+        return (0, 0, 1920, 1080)
+    try:
+        x = int(USER32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+        y = int(USER32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+        w = int(USER32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        h = int(USER32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        if w > 0 and h > 0:
+            return (x, y, w, h)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return (0, 0, 1920, 1080)
+
+
+def cursor_pos() -> tuple[int, int]:
+    """当前系统光标的物理像素坐标。"""
+    if USER32 is None:
+        return (960, 540)
+    try:
+        pt = wintypes.POINT()
+        if USER32.GetCursorPos(ctypes.byref(pt)):
+            return (int(pt.x), int(pt.y))
+    except (AttributeError, OSError):
+        pass
+    x, y, w, h = virtual_desktop()
+    return (x + w // 2, y + h // 2)
 
 
 def is_admin() -> bool:
@@ -205,16 +322,82 @@ def is_window_elevated(hwnd: int) -> bool:
         kernel32.CloseHandle(proc)
 
 
+def _window_class(hwnd: int) -> str:
+    if USER32 is None or not hwnd:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        if USER32.GetClassNameW(wintypes.HWND(hwnd), buf, len(buf)):
+            return buf.value.strip().lower()
+    except (AttributeError, OSError):
+        pass
+    return ""
+
+
+def _window_alive(hwnd: int) -> bool:
+    if USER32 is None or not hwnd:
+        return False
+    try:
+        return bool(USER32.IsWindow(wintypes.HWND(hwnd)))
+    except (AttributeError, OSError):
+        # 精简 user32 / 测试替身没有 IsWindow 时，退化为「句柄非零即有效」。
+        return True
+
+
+def _remember_game_window(hwnd: int) -> None:
+    global _game_hwnd_cache
+    if hwnd:
+        _game_hwnd_cache = int(hwnd)
+
+
+def _exe_matches_game(exe: str) -> bool:
+    """进程名是否为目标游戏本体（不读窗口类，不猜宿主进程）。"""
+    exe = (exe or "").lower()
+    return bool(exe) and (
+        exe in GAME_EXE_NAMES or "petitplanet" in exe or "xingbugudi" in exe
+    )
+
+
+def _title_matches_game(title: str) -> bool:
+    """窗口标题是否含目标游戏标识。"""
+    title = (title or "").lower()
+    return bool(title) and any(tok in title for tok in GAME_TITLE_TOKENS)
+
+
 def _matches_game(hwnd: int) -> bool:
+    """综合进程名与窗口标题判定目标窗口，窗口类不作身份依据。
+
+    只有能区分具体游戏的强证据（exe 命中或标题命中）才认定为《星布谷地》；
+    身份无法确认时安全失败，绝不向未知窗口注入键鼠。进程名读不到（反作弊）
+    时仍可用标题命中来兼容；两者都读不到则不予认定。
+    """
     if not hwnd:
         return False
     exe = _window_process_exe(hwnd)
-    if exe in GAME_EXE_NAMES:
+    if _exe_matches_game(exe):
         return True
-    title = _window_title(hwnd).lower()
-    if title and any(tok in title for tok in GAME_TITLE_TOKENS):
+    title = _window_title(hwnd)
+    return _title_matches_game(title)
+
+
+def _cached_window_valid(hwnd: int) -> bool:
+    """复核缓存的游戏窗口是否仍可信任。
+
+    缓存窗口此前已经过强判据确认。反作弊间歇拒绝时 exe/标题读不到 → 继续信任，
+    避免映射抖动；但只要读到明确「非游戏」的进程名且标题也不命中，就判定句柄
+    已被复用 / 游戏已退出，令缓存失效，防止误投递。
+    """
+    if not hwnd or not _window_alive(hwnd):
+        return False
+    exe = _window_process_exe(hwnd)
+    title = _window_title(hwnd)
+    if _exe_matches_game(exe) or _title_matches_game(title):
         return True
-    return False
+    # 读到明确「非游戏」的进程名或标题 → 句柄已被复用 / 游戏已退出，缓存失效。
+    # 只有 exe 与标题都读不到（反作弊同时拒绝两类查询）时才沿用缓存，避免抖动。
+    if (exe and not _exe_matches_game(exe)) or (title and not _title_matches_game(title)):
+        return False
+    return True
 
 
 def find_game_window() -> int:
@@ -222,10 +405,19 @@ def find_game_window() -> int:
         return 0
     fg = int(USER32.GetForegroundWindow() or 0)
     if _matches_game(fg):
+        _remember_game_window(fg)
         return fg
+
+    # 缓存的窗口可能仍在后台（例如控制面板被点到前台），仍应报告「游戏已运行」。
+    # 但句柄可能被系统复用给别的进程，命中前必须复核身份。
+    cached = int(_game_hwnd_cache or 0)
+    if cached and _cached_window_valid(cached):
+        return cached
+
     for title in ("星布谷地", "PetitPlanet", "Petit Planet"):
         hwnd = int(USER32.FindWindowW(None, title) or 0)
         if hwnd and _matches_game(hwnd):
+            _remember_game_window(hwnd)
             return hwnd
 
     found = [0]
@@ -238,6 +430,8 @@ def find_game_window() -> int:
         return True
 
     USER32.EnumWindows(WNDENUMPROC(_cb), 0)
+    if found[0]:
+        _remember_game_window(found[0])
     return found[0]
 
 
@@ -245,12 +439,32 @@ def is_game_foreground() -> bool:
     if USER32 is None:
         return False
     fg = int(USER32.GetForegroundWindow() or 0)
-    return _matches_game(fg)
+    if not fg:
+        return False
+    # 反作弊会间歇性拒绝进程名查询；只要前台仍是已确认过的那个窗口就继续注入。
+    # 复核身份，避免窗口句柄被复用后继续向非游戏窗口投递输入。
+    cached = int(_game_hwnd_cache or 0)
+    if cached and fg == cached and _cached_window_valid(fg):
+        return True
+    if _matches_game(fg):
+        _remember_game_window(fg)
+        return True
+    return False
 
 
 def game_status() -> dict:
     hwnd = find_game_window()
     admin = is_admin()
+    fg = int(USER32.GetForegroundWindow() or 0) if USER32 is not None else 0
+    fg_exe = _window_process_exe(fg)
+    fg_title = _window_title(fg)
+    fg_class = _window_class(fg)
+    diag = {
+        "fg_exe": fg_exe,
+        "fg_title": fg_title,
+        "fg_class": fg_class,
+        "fg_matched": bool(fg and _matches_game(fg)),
+    }
     if not hwnd:
         return {
             "game_running": False,
@@ -259,6 +473,7 @@ def game_status() -> dict:
             "is_admin": admin,
             "game_elevated": False,
             "uipi_blocked": False,
+            **diag,
         }
     fg = is_game_foreground()
     elevated = is_window_elevated(hwnd)
@@ -269,6 +484,7 @@ def game_status() -> dict:
         "is_admin": admin,
         "game_elevated": elevated,
         "uipi_blocked": bool(elevated and not admin),
+        **diag,
     }
 
 
@@ -285,9 +501,10 @@ class InputSink:
         self._right_pulse_until = 0.0
         self._carry_x = 0.0
         self._carry_y = 0.0
+        self._dither_phase = 0.0  # P2 量化抖动的确定性低差异相位
+        self._last_delta_x = 0.0  # 上一帧连续输入方向，用于识别真正的换向
+        self._last_delta_y = 0.0
         self._wheel_next_at = 0.0  # 滚轮 hold 重复节流的下一次可发送时刻
-        self._nav_next_at: dict[str, float] = {}  # 各方向键下一次可发送时刻（推一下立即发，按住重复）
-        self._nav_was_down: set[str] = set()      # 上一帧按住的方向键，用于检测「推一下」边沿
         # 滚轮发送计数：界面可实时看到事件是否真的送达系统，区分「没触发」与「游戏不响应」。
         self.wheel_up_sent = 0
         self.wheel_down_sent = 0
@@ -295,6 +512,46 @@ class InputSink:
         self.active = False
         self.last_send_ok = True
         self.last_error = 0
+
+    def foreground_client_size(self) -> tuple[int, int]:
+        """前台窗口客户区 (宽, 高)，物理像素（本进程已 DPI aware）。
+
+        用于把基准 1917×1198 的格距分别等比换算到当前窗口 / 分辨率。
+        只查询 Win32 窗口句柄，不读取游戏进程内存、不注入、不截图。
+        """
+        if USER32 is None:
+            return (0, 0)
+        try:
+            hwnd = int(USER32.GetForegroundWindow() or 0)
+            if not hwnd:
+                return (0, 0)
+            rect = wintypes.RECT()
+            if not USER32.GetClientRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+                return (0, 0)
+            return (max(0, int(rect.right - rect.left)), max(0, int(rect.bottom - rect.top)))
+        except Exception:
+            return (0, 0)
+
+    def foreground_client_width(self) -> int:
+        """兼容旧调用：只返回客户区宽度。"""
+        return self.foreground_client_size()[0]
+
+    def cursor_visible(self) -> bool:
+        """系统鼠标光标是否可见：游戏菜单里通常显示光标，自由行走时隐藏。
+
+        这是系统级 Win32 查询（GetCursorInfo），不读游戏进程、不做屏幕截图识别。
+        带内核反作弊或自绘光标的游戏可能不准，故只作为辅助信号并可在工作台关闭。
+        """
+        if USER32 is None:
+            return False
+        try:
+            info = CURSORINFO()
+            info.cbSize = ctypes.sizeof(CURSORINFO)
+            if not USER32.GetCursorInfo(ctypes.byref(info)):
+                return False
+            return bool(info.flags & 0x00000001)  # CURSOR_SHOWING
+        except Exception:
+            return False
 
     def _send(self, item: INPUT) -> bool:
         if USER32 is None:
@@ -309,7 +566,12 @@ class InputSink:
         self.last_error = 0
         return True
 
-    def _key(self, vk: int, down: bool) -> None:
+    def _key(self, vk: int, down: bool) -> bool:
+        """发送一次按键/松键事件，返回 SendInput 是否成功（H3）。
+
+        调用方据此决定是否提交内部状态：失败时不得把「按下/释放」记为已完成，
+        否则下一帧不会重试（按下丢失）或内部已清空但游戏仍认为键按着（松手卡键）。
+        """
         scan = int(USER32.MapVirtualKeyW(vk, 0)) if USER32 else 0
         flags = KEYEVENTF_SCANCODE | (0 if down else KEYEVENTF_KEYUP)
         # 方向键带扩展键标志，且 wVk 必须给虚拟键码（不能为 0），
@@ -318,9 +580,10 @@ class InputSink:
             flags |= KEYEVENTF_EXTENDEDKEY
         item = INPUT(type=INPUT_KEYBOARD)
         item.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
-        self._send(item)
+        return self._send(item)
 
-    def _mouse_button(self, which: str, down: bool) -> None:
+    def _mouse_button(self, which: str, down: bool) -> bool:
+        """发送鼠标按键事件，返回 SendInput 是否成功（H3）。"""
         if which == "left":
             flags = MOUSEEVENTF_LEFTDOWN if down else MOUSEEVENTF_LEFTUP
         elif which == "right":
@@ -329,14 +592,19 @@ class InputSink:
             flags = MOUSEEVENTF_MIDDLEDOWN if down else MOUSEEVENTF_MIDDLEUP
         item = INPUT(type=INPUT_MOUSE)
         item.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=flags, time=0, dwExtraInfo=0)
-        self._send(item)
+        return self._send(item)
 
-    def _move(self, dx: int, dy: int) -> None:
+    def _move(self, dx: int, dy: int) -> bool:
+        """相对位移：仅用于行走态右摇杆转视角 / 触控板手势。
+
+        注意：相对位移会被 Windows「提高指针精确度」与指针速度放大 1~2 倍且
+        非线性，视角转动与触控板鼠标因此用确定性抖动量化补偿。
+        """
         if not dx and not dy:
-            return
+            return False
         item = INPUT(type=INPUT_MOUSE)
         item.mi = MOUSEINPUT(dx=dx, dy=dy, mouseData=0, dwFlags=MOUSEEVENTF_MOVE, time=0, dwExtraInfo=0)
-        self._send(item)
+        return self._send(item)
 
     def _wheel(self, direction: int) -> bool:
         """发送一格鼠标滚轮（direction>0 向上，<0 向下）。
@@ -382,32 +650,20 @@ class InputSink:
             "last_wheel_at": self.last_wheel_at,
         }
 
-    def _nav_tap(self, vk: int) -> bool:
-        """发送一次方向键点按（keydown + keyup），带虚拟键码与扩展键标志。
-
-        方向键（↑↓←→）是键盘扩展键，必须置 KEYEVENTF_EXTENDEDKEY，
-        否则系统会当成小键盘 8/4/6/2；wVk 必须给虚拟键码（不能为 0），
-        否则 Unity InputSystem 读不到。实际导航走 _key_pulse_until 跨帧保持，
-        此方法保留供直接点按调用与底层事件测试。
-        """
-        if USER32 is None:
-            return False
-        scan = int(USER32.MapVirtualKeyW(vk, 0))
-        flags = KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY
-        down = INPUT(type=INPUT_KEYBOARD)
-        down.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
-        up = INPUT(type=INPUT_KEYBOARD)
-        up.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
-        ok1 = self._send(down)
-        ok2 = self._send(up)
-        return ok1 and ok2
-
     def _sync_keys(self, wanted: set[int]) -> None:
-        for vk in wanted - self._keys:
-            self._key(vk, True)
-        for vk in self._keys - wanted:
-            self._key(vk, False)
-        self._keys = wanted
+        """把内部按键状态同步到系统，只有发送成功的事件才提交状态（H3）。
+
+        - 按下失败：不加入 self._keys，下一帧会重新尝试按下（避免首次失败后永久丢失）。
+        - 释放失败：保留在 self._keys，下一帧继续尝试释放（避免卡键）。
+        - 释放优先于按下：同一帧里先松开不再需要的键，降低卡键风险。
+        迭代用快照，避免在集合上边遍历边改。
+        """
+        for vk in list(self._keys - wanted):
+            if self._key(vk, False):
+                self._keys.discard(vk)
+        for vk in list(wanted - self._keys):
+            if self._key(vk, True):
+                self._keys.add(vk)
 
     def apply_actions(
         self,
@@ -472,7 +728,6 @@ class InputSink:
         wanted_left = ts < self._left_pulse_until
         wanted_right = ts < self._right_pulse_until
 
-        nav_down_now: set[str] = set()
         for act_id in held_actions:
             spec = ACTIONS_BY_ID.get(act_id)
             if spec is None:
@@ -483,19 +738,6 @@ class InputSink:
                     if self._wheel(1 if spec.output == "WHEEL_UP" else -1) is not False:
                         self._wheel_next_at = ts + WHEEL_REPEAT_SECONDS
                 continue
-            if spec.output in NAV_VK:
-                # 菜单光标：推一下立即发一次，按住每 150ms 重复一次。
-                # 关键：用跨帧脉冲保持 80ms（而非同帧 down+up），Unity InputSystem
-                # 轮询式采样才能捕获到按下事件；并复用 _key 走 wVk + 扩展键标志。
-                nav_down_now.add(spec.output)
-                is_new = spec.output not in self._nav_was_down
-                if is_new or ts >= self._nav_next_at.get(spec.output, 0.0):
-                    nav_vk = VK[NAV_VK[spec.output]]
-                    self._key_pulse_until[nav_vk] = max(
-                        self._key_pulse_until.get(nav_vk, 0.0), ts + NAV_HOLD_SECONDS
-                    )
-                    self._nav_next_at[spec.output] = ts + NAV_REPEAT_SECONDS
-                continue
             if spec.output == "mouse_left":
                 wanted_left = True
             elif spec.output == "mouse_right":
@@ -503,12 +745,8 @@ class InputSink:
             elif spec.output in VK:
                 wanted.add(VK[spec.output])
 
-        # 方向键松开后清掉节流状态，保证下次「推一下」立即响应
-        for nav_id in list(self._nav_next_at):
-            if nav_id not in nav_down_now:
-                self._nav_next_at.pop(nav_id, None)
-        self._nav_was_down = nav_down_now
-
+        # 仅触控板鼠标模式（DualSense）自动按住 Alt 显现游戏内光标；
+        # 手动显鼠标由 R3(show_mouse) 的 LALT 动作走下方键盘汇总，互不干扰。
         if hold_alt_override:
             wanted.add(VK["LALT"])
 
@@ -522,21 +760,37 @@ class InputSink:
         self._sync_keys(wanted)
 
         # 3) 鼠标左右键同步
-        if wanted_left != self._left:
-            self._mouse_button("left", wanted_left)
+        # 鼠标键同样只有发送成功才提交内部状态（H3）：失败保留旧状态供下一帧重试。
+        if wanted_left != self._left and self._mouse_button("left", wanted_left):
             self._left = wanted_left
-        if wanted_right != self._right:
-            self._mouse_button("right", wanted_right)
+        if wanted_right != self._right and self._mouse_button("right", wanted_right):
             self._right = wanted_right
 
-        # 4) 右摇杆视角 + DualSense 触控板鼠标平滑移动
-        if dt > 0:
-            self._carry_x += look_x * LOOK_SPEED * dt
-            self._carry_y -= look_y * LOOK_SPEED * dt
-        self._carry_x += touch_mouse_dx
-        self._carry_y += touch_mouse_dy
+        # 4) 右摇杆 / 触控板鼠标：右摇杆转视角（相对位移，LOOK_SPEED × look_sensitivity），
+        # 触控板鼠标事件在鼠标模式下叠加到同一相对位移上。
+        look_dx = look_x * LOOK_SPEED * dt if dt > 0 else 0.0
+        look_dy = -look_y * LOOK_SPEED * dt if dt > 0 else 0.0
+        delta_x = look_dx + touch_mouse_dx
+        delta_y = look_dy + touch_mouse_dy
 
-        dx, dy = int(self._carry_x), int(self._carry_y)
+        # 仅在输入方向真正翻转时丢弃不足 1px 的残余（累加前判定），消除
+        # 「推了半天才转」的换向迟滞。不能看 carry 的符号：抖动会让 carry
+        # 短暂变成与输入相反的「欠债」，那是必须保留的量化误差，清掉就会
+        # 破坏平均速率守恒。静止帧不清尾 —— _quantize_axis 对 delta==0
+        # 不抖动，残余本来就不会被发出。
+        if abs(self._carry_x) < 1.0 and self._last_delta_x * delta_x < 0.0:
+            self._carry_x = 0.0
+        if abs(self._carry_y) < 1.0 and self._last_delta_y * delta_y < 0.0:
+            self._carry_y = 0.0
+        self._last_delta_x = delta_x
+        self._last_delta_y = delta_y
+        self._carry_x += delta_x
+        self._carry_y += delta_y
+
+        # x / y 用相差半周期的相位，避免两轴同时凑整形成对角 1px 跳。
+        self._dither_phase = (self._dither_phase + _DITHER_STEP) % 1.0
+        dx = _quantize_axis(self._carry_x, delta_x, self._dither_phase)
+        dy = _quantize_axis(self._carry_y, delta_y, (self._dither_phase + 0.5) % 1.0)
         if dx or dy:
             self._carry_x -= dx
             self._carry_y -= dy
@@ -573,26 +827,29 @@ class InputSink:
         )
 
     def release_all(self) -> None:
+        """释放所有当前按下的键鼠；发送失败的保留状态，供后续帧重试（H3）。
+
+        脉冲计时一律清空（避免过期脉冲继续注入），但实际按键/鼠标只有确认
+        松键事件发送成功才从状态中移除，防止「内部已清空但系统仍按着」卡键。
+        """
         for vk in list(self._keys):
-            self._key(vk, False)
-        self._keys.clear()
+            if self._key(vk, False):
+                self._keys.discard(vk)
         self._key_pulse_until.clear()
         self._left_pulse_until = 0.0
         self._right_pulse_until = 0.0
-        if self._left:
-            self._mouse_button("left", False)
+        if self._left and self._mouse_button("left", False):
             self._left = False
-        if self._right:
-            self._mouse_button("right", False)
+        if self._right and self._mouse_button("right", False):
             self._right = False
-        if self._middle:
-            self._mouse_button("middle", False)
+        if self._middle and self._mouse_button("middle", False):
             self._middle = False
         self._carry_x = 0.0
         self._carry_y = 0.0
+        self._dither_phase = 0.0
+        self._last_delta_x = 0.0
+        self._last_delta_y = 0.0
         self._wheel_next_at = 0.0  # 暂停 / 失焦后解除节流，恢复时第一帧即可滚动
-        self._nav_next_at.clear()
-        self._nav_was_down.clear()
         self.active = False
 
     def pulse(self, vk: int, seconds: float = 0.06) -> None:

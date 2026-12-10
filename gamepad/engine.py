@@ -32,7 +32,10 @@ class EngineConfig:
     nintendo_confirm_east: bool = False
     target_any_window: bool = False
     touchpad_sensitivity: float = 1.0
-    auto_alt_mouse_mode: bool = False
+    # 切到触控板鼠标模式时自动按住 Alt 显现游戏内光标（默认开启）。
+    # 游戏平时隐藏鼠标光标：不显现则触控板滑动看不到指针、轻点也点不中 UI。
+    # 仅对 DualSense 生效（见 Daemon._auto_show_mouse_hold），开关保留可手动关闭。
+    auto_alt_mouse_mode: bool = True
 
     def update(self, patch: dict) -> dict:
         if "deadzone_left" in patch:
@@ -132,8 +135,10 @@ class Engine:
 
         move_x = apply_deadzone(reading.left_x, cfg.deadzone_left)
         move_y = apply_deadzone(reading.left_y, cfg.deadzone_left)
-        look_x = apply_deadzone(reading.right_x, cfg.deadzone_right) * cfg.look_sensitivity
-        look_y = apply_deadzone(reading.right_y, cfg.deadzone_right) * cfg.look_sensitivity
+        stick_x = apply_deadzone(reading.right_x, cfg.deadzone_right)
+        stick_y = apply_deadzone(reading.right_y, cfg.deadzone_right)
+        look_x = stick_x * cfg.look_sensitivity
+        look_y = stick_y * cfg.look_sensitivity
         if cfg.invert_y:
             look_y = -look_y
 
