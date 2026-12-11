@@ -6,6 +6,7 @@ import ctypes
 import http.client
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -74,6 +75,13 @@ from gamepad.profiles import PROFILES, classify, classify_detail, profile_for  #
 from gamepad.sink import InputSink  # noqa: E402
 from gamepad.touchpad import TouchpadProcessor  # noqa: E402
 from gamepad.ui import MAX_REQUEST_BYTES, safe_json_for_script, serve  # noqa: E402
+
+
+def workbench_source():
+    return "\n".join(
+        (ROOT / "ui" / name).read_text(encoding="utf-8")
+        for name in ("index.html", "workbench.css", "workbench-api.js", "workbench.js")
+    )
 
 
 class ProfileTests(unittest.TestCase):
@@ -236,16 +244,144 @@ class NativeHidParserTests(unittest.TestCase):
 
 class BindingsAndChordTests(unittest.TestCase):
     def test_all_petit_planet_actions_have_defaults(self):
-        # 20 个游戏动作 + 滚轮上/下 + 1 个确认扩展动作 + 7 项补充键位；选格/跳格 4 项已移除
-        self.assertEqual(len(ACTION_CATALOG), 30)
-        # 30 项全部有默认绑定；四个补充面板一律单键，不用 Menu/Back 组合。
-        # 选格 / Back+十字键跳格功能已整体移除。
+        # 常规动作 31 项（含新增场景按钮）+ 建造模式专属动作 17 项，共 48。
+        self.assertEqual(len(ACTION_CATALOG), 48)
+        # 常规动作默认都有绑定；close_ui 改为独立可绑定动作，默认不占用 B；
+        # 建造动作的默认键位在 build_overrides 覆盖层，除 build_toggle 外默认留空。
         for spec in ACTION_CATALOG:
+            if spec.id == "close_ui":
+                continue
+            if spec.group == "build" and spec.id != "build_toggle":
+                continue
             self.assertTrue(DEFAULT_BINDINGS[spec.id])
         for action_id in ("activity_center", "star_sea", "planet_build", "precision_plant"):
             self.assertNotIn("+", DEFAULT_BINDINGS[action_id])
         # 按用户决定，确认点击绑回 A
         self.assertEqual(DEFAULT_BINDINGS["confirm_click"], "south")
+
+    def test_build_actions_live_in_override_layer(self):
+        # 建造专属键位全部落在 build_overrides，且只作用于 group=build 的动作或让位屏蔽。
+        from gamepad.bindings import ACTIONS_BY_ID, DEFAULT_BUILD_OVERRIDES
+        for action_id in DEFAULT_BUILD_OVERRIDES:
+            self.assertIn(action_id, ACTIONS_BY_ID)
+        build_ids = [a.id for a in ACTION_CATALOG if a.group == "build"]
+        self.assertEqual(len(build_ids), 17)
+        for action_id in ("build_rotate", "build_focus", "build_reclaim",
+                          "build_tool_1", "build_tool_2", "build_tool_3", "build_tool_4",
+                          "build_river_1", "build_river_2", "build_river_3",
+                          "build_hill_1", "build_hill_2", "build_hill_3",
+                          "build_tool_cycle", "build_undo", "build_redo"):
+            self.assertIn(action_id, DEFAULT_BUILD_OVERRIDES)
+        # 让位键：普通功能在建造模式屏蔽（滚轮已恢复，不在让位列表）。
+        for masked in ("bag", "planet_build", "precision_plant", "map", "emote",
+                       "meal", "camera", "starbay", "dig_soil", "sow_seed",
+                       "water_crop", "star_sea", "slow_walk"):
+            self.assertEqual(DEFAULT_BUILD_OVERRIDES[masked], "")
+        # 滚轮在建造模式恢复为 RB+↑/↓。
+        self.assertEqual(DEFAULT_BUILD_OVERRIDES["wheel_up"], "r1+dpad_up")
+        self.assertEqual(DEFAULT_BUILD_OVERRIDES["wheel_down"], "r1+dpad_down")
+
+    def test_build_rb_combos_and_combo_key_output(self):
+        # 点按 RB=切工具组；RB+LT=撤销；RB+RT=重做；RB+↑/↓=滚轮，四者互不串扰。
+        from gamepad.sink import resolve_output_vks, VK
+        store = BindingStore(path=None)
+        build = store.effective_bindings(True)
+        self.assertEqual(build["build_tool_cycle"], "r1")
+        self.assertEqual(build["build_undo"], "r1+l2")
+        self.assertEqual(build["build_redo"], "r1+r2")
+
+        r = ChordResolver()
+        r.step(frozenset({Button.R1}), build, now=0.0)
+        f = r.step(frozenset(), build, now=0.1)  # 松开帧触发点按
+        self.assertIn("build_tool_cycle", f.tapped_actions)
+        self.assertNotIn("build_undo", f.tapped_actions)
+
+        for pressed, expected in (
+            (frozenset({Button.R1, Button.L2}), "build_undo"),
+            (frozenset({Button.R1, Button.R2}), "build_redo"),
+        ):
+            f2 = ChordResolver().step(pressed, build, now=1.0)
+            self.assertIn(expected, f2.tapped_actions)
+            self.assertNotIn("build_tool_cycle", f2.tapped_actions)
+        # RB+↑/↓ = 滚轮上/下（hold），不误触发工具组切换。
+        fw = ChordResolver().step(frozenset({Button.R1, Button.DPAD_UP}), build, now=2.0)
+        self.assertIn("wheel_up", fw.held_actions)
+        self.assertNotIn("build_tool_cycle", fw.tapped_actions)
+
+        self.assertEqual(resolve_output_vks("LCTRL+Z"), (VK["LCTRL"], VK["Z"]))
+        self.assertEqual(resolve_output_vks("LCTRL+SHIFT+Z"),
+                         (VK["LCTRL"], VK["SHIFT"], VK["Z"]))
+
+    def test_build_toggle_long_press_and_override_inheritance(self):
+        # 普通模式短按←=种植（松开帧触发）、长按←=build_toggle；回收已改到 X/□=west。
+        from gamepad.bindings import LONG_PRESS_SECONDS
+        store = BindingStore(path=None)
+        normal = store.effective_bindings(False)
+        build = store.effective_bindings(True)
+        self.assertEqual(normal["precision_plant"], "dpad_left")
+        self.assertEqual(build["build_reclaim"], "west")
+        self.assertEqual(build["precision_plant"], "")  # precision_plant 让位
+
+        r1 = ChordResolver()
+        r1.step(frozenset({Button.DPAD_LEFT}), normal, now=0.0)
+        rel = r1.step(frozenset(), normal, now=0.1)
+        self.assertIn("precision_plant", rel.tapped_actions)
+
+        r2 = ChordResolver()
+        r2.step(frozenset({Button.DPAD_LEFT}), normal, now=1.0)
+        held = r2.step(frozenset({Button.DPAD_LEFT}), normal, now=1.0 + LONG_PRESS_SECONDS + 0.01)
+        self.assertIn("build_toggle", held.held_actions)
+
+        r3 = ChordResolver()
+        f = r3.step(frozenset({Button.WEST}), build, now=2.0)
+        self.assertIn("build_reclaim", f.tapped_actions)
+        self.assertNotIn("precision_plant", f.tapped_actions)
+
+    def test_build_tool_groups_share_dpad_and_only_active_group_resolves(self):
+        # 三组工具统一 ↑/↓/→；tool_group 决定哪一组生效，避免同帧触发三组。
+        from gamepad.bindings import BUILD_TOOL_GROUPS, LONG_PRESS_SECONDS
+        store = BindingStore(path=None)
+        self.assertEqual(len(BUILD_TOOL_GROUPS), 3)
+        for group_index, group in enumerate(BUILD_TOOL_GROUPS):
+            eff = store.effective_bindings(True, group_index)
+            # 当前组三键有效，其余两组六键全部置空
+            for aid in group:
+                self.assertTrue(eff[aid], f"组{group_index} 的 {aid} 应有效")
+            for gi2, group2 in enumerate(BUILD_TOOL_GROUPS):
+                if gi2 != group_index:
+                    for aid in group2:
+                        self.assertEqual(eff[aid], "", f"组{group_index} 下 {aid} 应置空")
+            # 十字键↑ 只解析出当前组的一个工具动作（不含另两组）
+            f = ChordResolver().step(frozenset({Button.DPAD_UP}), eff, now=group_index * 2.0)
+            self.assertNotIn("build_rotate", f.held_actions)  # 短按未达阈值不触发长按
+        # 长按时长达到阈值：旋转动作触发；短按松开：当前组工具 1 触发
+        eff0 = store.effective_bindings(True, 0)
+        r = ChordResolver()
+        r.step(frozenset({Button.DPAD_UP}), eff0, now=0.0)
+        h = r.step(frozenset({Button.DPAD_UP}), eff0, now=LONG_PRESS_SECONDS + 0.02)
+        self.assertIn("build_rotate", h.held_actions)
+        r2 = ChordResolver()
+        r2.step(frozenset({Button.DPAD_UP}), eff0, now=0.0)
+        t = r2.step(frozenset(), eff0, now=0.1)
+        self.assertIn("build_tool_1", t.tapped_actions)
+        # 滚轮在建造模式恢复
+        self.assertEqual(eff0["wheel_up"], "r1+dpad_up")
+        self.assertEqual(eff0["wheel_down"], "r1+dpad_down")
+
+    def test_build_overrides_persist_across_reload(self):
+        # 让位屏蔽项（普通动作）也必须在重载后保留，否则建造模式同键误触发。
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "bindings.json"
+            s1 = BindingStore(path=p)
+            s1.update(build_overrides_patch={"build_rotate": "south", "map": "dpad_right"})
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(raw["build_overrides"]["build_rotate"], "south")
+            s2 = BindingStore(path=p)
+            self.assertEqual(s2.build_overrides["build_rotate"], "south")
+            self.assertEqual(s2.build_overrides["map"], "dpad_right")
+            self.assertEqual(s2.effective_bindings(True)["build_rotate"], "south")
 
     def test_chord_suppresses_plain_key_and_modifier_solo_tap(self):
         resolver = ChordResolver()
@@ -275,8 +411,8 @@ class BindingsAndChordTests(unittest.TestCase):
         f5 = resolver2.step(frozenset(), DEFAULT_BINDINGS)
         self.assertIn("map", f5.tapped_actions)
 
-        # 4) RB/R1 + 十字键上/左 -> 滚轮上；组合期间用过 RB，松开不补发 RB 单键(F3)
-        fw = resolver.step(frozenset({Button.R1, Button.DPAD_LEFT}), DEFAULT_BINDINGS)
+        # 4) RB/R1 + 十字键上 -> 滚轮上；组合期间用过 RB，松开不补发 RB 单键(F3)
+        fw = resolver.step(frozenset({Button.R1, Button.DPAD_UP}), DEFAULT_BINDINGS)
         self.assertIn("wheel_up", fw.held_actions)
         f6 = resolver.step(frozenset(), DEFAULT_BINDINGS)
         self.assertNotIn("sprint", f6.tapped_actions)
@@ -302,21 +438,21 @@ class BindingsAndChordTests(unittest.TestCase):
             path = Path(tmp) / "bindings.json"
             store = BindingStore(path=path)
             self.assertEqual(normalize_chord("L1 + DPAD_UP"), "l1+dpad_up")
-            # 自由叠加：把 starbay 改成 wheel_up 的一个别名 r1+dpad_up，
+            # 自由叠加：把 starbay 改成与 wheel_up 相同的组合键 r1+dpad_up，
             # 两个功能共用同一组合键，wheel_up 保留原样（不再被自动清空）。
             store.update({"starbay": "r1+dpad_up"}, {"up": "guidebook"})
             self.assertEqual(store.bindings["starbay"], "r1+dpad_up")
-            self.assertEqual(store.bindings["wheel_up"], "r1+dpad_up|r1+dpad_left")
+            self.assertEqual(store.bindings["wheel_up"], "r1+dpad_up")
             self.assertEqual(store.touchpad_swipes["up"], "guidebook")
 
             reloaded = BindingStore(path=path)
             self.assertEqual(reloaded.bindings["starbay"], "r1+dpad_up")
-            self.assertEqual(reloaded.bindings["wheel_up"], "r1+dpad_up|r1+dpad_left")
+            self.assertEqual(reloaded.bindings["wheel_up"], "r1+dpad_up")
             self.assertEqual(reloaded.touchpad_swipes["up"], "guidebook")
 
             reloaded.reset()
             self.assertEqual(reloaded.bindings["starbay"], "l1+dpad_up")
-            self.assertEqual(reloaded.bindings["wheel_up"], "r1+dpad_up|r1+dpad_left")
+            self.assertEqual(reloaded.bindings["wheel_up"], "r1+dpad_up")
 
     def test_binding_store_tolerates_corrupt_json_encoding_and_bad_nested_values(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -428,13 +564,13 @@ class BindingsAndChordTests(unittest.TestCase):
             self.assertEqual(store.bindings["confirm_click"], "south")
             self.assertEqual(store.bindings["vault"], "south")
             # 原本绑 west 的背包也不该被清空（自由叠加）
-            self.assertEqual(store.bindings["bag"], "west")
+            self.assertEqual(store.bindings["bag"], DEFAULT_BINDINGS["bag"])
 
             # 再把确认点击改回 A：另外两个仍不受影响，背包保持
             store.update({"confirm_click": "south"})
             self.assertEqual(store.bindings["confirm_click"], "south")
             self.assertEqual(store.bindings["vault"], "south")
-            self.assertEqual(store.bindings["bag"], "west")
+            self.assertEqual(store.bindings["bag"], DEFAULT_BINDINGS["bag"])
             self.assertIsNone(validate_bindings(store.bindings))
 
             # 重启加载后原样保留
@@ -442,7 +578,7 @@ class BindingsAndChordTests(unittest.TestCase):
             self.assertEqual(loaded.bindings["interact"], "west")
             self.assertEqual(loaded.bindings["confirm_click"], "south")
             self.assertEqual(loaded.bindings["vault"], "south")
-            self.assertEqual(loaded.bindings["bag"], "west")
+            self.assertEqual(loaded.bindings["bag"], DEFAULT_BINDINGS["bag"])
 
         # 两个功能绑到同一组合键：同帧一起触发（叠加），且互不抑制
         resolver = ChordResolver()
@@ -1260,16 +1396,17 @@ class MenuNavigationTests(unittest.TestCase):
         self.assertEqual(ACTIONS_BY_ID["meal"].mode, "hold")
         self.assertEqual(DEFAULT_BINDINGS["precision_plant"], "dpad_left")
         self.assertEqual(DEFAULT_BINDINGS["camera"], "dpad_right")
-        # 手机 / 关闭界面叠加在 B；Menu 让给 F2
+        # 短按 B=场景按钮、长按 B=手机；关闭界面不再默认占 B；Menu 让给 F2
         self.assertEqual(DEFAULT_BINDINGS["phone"], "east")
-        self.assertEqual(DEFAULT_BINDINGS["close_ui"], "east")
+        self.assertEqual(DEFAULT_BINDINGS["context_exit"], "east")
+        self.assertEqual(DEFAULT_BINDINGS["close_ui"], "")
         self.assertEqual(DEFAULT_BINDINGS["activity_center"], "start")
         # LB 冲刺
         self.assertEqual(DEFAULT_BINDINGS["sprint"], "l1")
         self.assertEqual(DEFAULT_BINDINGS["stow_tool"], "back")
-        # RB+十字键 = 滚轮：上/左向上，下/右向下
-        self.assertEqual(DEFAULT_BINDINGS["wheel_up"], "r1+dpad_up|r1+dpad_left")
-        self.assertEqual(DEFAULT_BINDINGS["wheel_down"], "r1+dpad_down|r1+dpad_right")
+        # RB+十字键 = 滚轮：↑向上（拉近），↓向下（拉远）
+        self.assertEqual(DEFAULT_BINDINGS["wheel_up"], "r1+dpad_up")
+        self.assertEqual(DEFAULT_BINDINGS["wheel_down"], "r1+dpad_down")
         # 跳跃/翻越归到 A 键；工具使用仍是 RT
         self.assertEqual(DEFAULT_BINDINGS["vault"], "south")
         self.assertEqual(DEFAULT_BINDINGS["use_tool"], "r2")
@@ -1277,7 +1414,7 @@ class MenuNavigationTests(unittest.TestCase):
         self.assertFalse(any(k.startswith("nav_") for k in DEFAULT_BINDINGS))
 
     def test_ui_has_confirm_and_dpad_actions(self):
-        html = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
+        html = workbench_source()
         for token in ("confirm_click", "stow_tool", "十字键原生功能"):
             self.assertIn(token, html)
         for token in ("nav_up", "cfgGridStep", "gridMoveCount"):
@@ -1285,8 +1422,65 @@ class MenuNavigationTests(unittest.TestCase):
 
 
 class AssetTests(unittest.TestCase):
-    def test_ui_has_three_native_controller_illustrations(self):
+    def test_workbench_state_contract_across_platforms(self):
+        state = Hub().snapshot()
+        android = (ROOT / "android/src/com/petitpad/gamepad/PadState.java").read_text(encoding="utf-8")
+        android_state = android.split("String buildStateJson()", 1)[1]
+        android_action = android.split("JSONObject toJson()", 1)[1].split("class DeviceInfo", 1)[0]
+        state_fields = {
+            "enabled", "device", "devices", "config", "actions", "bindings",
+            "touchpad_swipes", "touchpad", "reading", "active_actions", "active_modifiers",
+        }
+        action_fields = {"id", "name", "group", "mode", "key_label", "default_chord"}
+        self.assertLessEqual(state_fields, state.keys())
+        self.assertLessEqual(state_fields, set(re.findall(r'root\.put\("([^"]+)"', android_state)))
+        self.assertLessEqual(action_fields, set(re.findall(r'o\.put\("([^"]+)"', android_action)))
+        self.assertTrue(all(action_fields <= action.keys() for action in state["actions"]))
+
+        android_ids = set(re.findall(r'new ActionSpec\("([^"]+)"', android))
+        windows_ids = {action["id"] for action in state["actions"]}
+        self.assertLessEqual({"use_tool", "vault", "interact", "close_ui"}, android_ids)
+        self.assertLessEqual(android_ids, windows_ids)
+
+    def test_workbench_loads_local_scripts_and_styles(self):
+        server = serve(Hub(), port=0)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with urllib.request.urlopen(base, timeout=3) as response:
+                html = response.read().decode("utf-8")
+            self.assertLess(html.index('src="workbench-api.js"'), html.index('src="workbench.js"'))
+            for name, attr, mime in (
+                ("workbench.css", "href", "text/css"),
+                ("workbench-api.js", "src", "text/javascript"),
+                ("workbench.js", "src", "text/javascript"),
+            ):
+                with self.subTest(asset=name):
+                    self.assertIn(f'{attr}="{name}"', html)
+                    with urllib.request.urlopen(f"{base}/{name}", timeout=3) as response:
+                        self.assertEqual(response.headers.get_content_type(), mime)
+                        self.assertEqual(response.read(), (ROOT / "ui" / name).read_bytes())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_workbench_build_section_and_catalog_sync(self):
+        js = (ROOT / "ui" / "workbench.js").read_text(encoding="utf-8")
         html = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
+        # 前端动作目录必须与后端 ACTION_CATALOG 同步（含 17 项建造动作）。
+        js_ids = set(re.findall(r'\{id:"([^"]+)", name:"', js))
+        backend_ids = {a.id for a in ACTION_CATALOG}
+        self.assertEqual(js_ids & backend_ids, backend_ids)
+        for token in ("state.capture_active", "buildActions", "buildModeBadge", "buildOverrides",
+                      "build_overrides", "buildMode", "effectiveBuildBindings",
+                      "buildToolGroup", "build_tool_group", "BUILD_GROUPS"):
+            self.assertIn(token, js)
+        self.assertIn('id="buildActions"', html)
+        self.assertIn('id="buildModeBadge"', html)
+        # 建造模式键位编辑走独立字段，不能误写普通 bindings。
+        self.assertIn("build_overrides: {[actId]: newChord}", js)
+
+    def test_ui_has_three_native_controller_illustrations(self):
+        html = workbench_source()
         for token in ("XBOX_BODY", "PS_BODY", "SWITCH_BODY", "psSymbol", "pressedRing", "<!--BOOT-->"):
             self.assertIn(token, html)
         for symbol in ("triangle", "circle", "square", "cross"):
@@ -1497,8 +1691,8 @@ class WheelInputTests(unittest.TestCase):
         resolver = ChordResolver()
         sink = sm.InputSink()
         pressed = [
-            frozenset(), frozenset({Button.R1, Button.DPAD_LEFT}),
-            frozenset(), frozenset({Button.R1, Button.DPAD_RIGHT}),
+            frozenset(), frozenset({Button.R1, Button.DPAD_UP}),
+            frozenset(), frozenset({Button.R1, Button.DPAD_DOWN}),
         ]
         with mock.patch.object(sm.USER32, "SendInput", fake):
             for i, p in enumerate(pressed):
@@ -1994,7 +2188,7 @@ class DeviceDiagnosticsTests(unittest.TestCase):
             server.server_close()
 
     def test_ui_shows_frame_and_build_diagnostics(self):
-        html = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
+        html = workbench_source()
         for token in ("diagFrames", "diagBuild", "zeroFrameHint", "data_ok === false", "state.build_id", "last_report_id"):
             self.assertIn(token, html)
 
@@ -2225,7 +2419,7 @@ class DualSenseReportModeTests(unittest.TestCase):
             self.assertEqual(hub.snapshot()["report_mode"], REPORT_MODE_BT_SIMPLE)
 
     def test_ui_shows_report_mode_diagnostics(self):
-        html = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
+        html = workbench_source()
         for token in (
             "diagReportMode", "蓝牙简化报告", "蓝牙简化 · 已尝试恢复",
             "report_mode === \"bt-simple\"", "零强度保活包",
@@ -2321,7 +2515,7 @@ class DualSenseAutoShowMouseTests(unittest.TestCase):
         self.assertFalse(seen[-1]["hold_alt_override"])
 
     def test_ui_defaults_and_wording(self):
-        html = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
+        html = workbench_source()
         for token in (
             "auto_alt_mouse_mode: true",
             'id="cfgAutoAlt" checked',
@@ -2840,20 +3034,47 @@ class SupplementSevenActionsTests(unittest.TestCase):
         self.assertIn("map", f2b.tapped_actions)
         self.assertNotIn("emote", f2b.held_actions)
 
-    def test_phone_and_close_ui_stack_on_east(self):
-        # 叠加：两个动作输出同为 ESC，同帧只登记一次脉冲。
+    def test_short_b_clicks_scene_button_long_b_opens_phone(self):
+        from gamepad.bindings import LONG_PRESS_SECONDS
+        # 默认：close_ui 不再占用 B；短按 B = 场景按钮，长按 B = 手机(Esc)。
         self.assertEqual(DEFAULT_BINDINGS["phone"], "east")
-        self.assertEqual(DEFAULT_BINDINGS["close_ui"], "east")
-        resolver = ChordResolver()
-        f = resolver.step(frozenset({Button.EAST}), DEFAULT_BINDINGS)
-        self.assertIn("phone", f.tapped_actions)
-        self.assertIn("close_ui", f.tapped_actions)
+        self.assertEqual(DEFAULT_BINDINGS["context_exit"], "east")
+        self.assertEqual(DEFAULT_BINDINGS["close_ui"], "")
+        self.assertEqual(ACTIONS_BY_ID["phone"].mode, "long")
+        self.assertEqual(ACTIONS_BY_ID["context_exit"].mode, "tap")
+
+        short = ChordResolver()
+        short.step(frozenset({Button.EAST}), DEFAULT_BINDINGS, now=0.0)
+        f_short = short.step(frozenset(), DEFAULT_BINDINGS, now=0.1)
+        self.assertIn("context_exit", f_short.tapped_actions)
+        self.assertNotIn("phone", f_short.held_actions)
+        self.assertNotIn("phone", f_short.tapped_actions)
+
+        long_press = ChordResolver()
+        long_press.step(frozenset({Button.EAST}), DEFAULT_BINDINGS, now=0.0)
+        f_long = long_press.step(
+            frozenset({Button.EAST}), DEFAULT_BINDINGS,
+            now=LONG_PRESS_SECONDS + 0.02,
+        )
+        self.assertIn("phone", f_long.held_actions)
+        self.assertNotIn("context_exit", f_long.tapped_actions)
+
+    def test_context_button_click_targets_game_window(self):
         from gamepad import sink as sm
         sink = sm.InputSink()
-        self._frame(sink, tapped=("phone", "close_ui"), now=1.0)
-        self.assertAlmostEqual(
-            sink._key_pulse_until[sm.VK["ESC"]], 1.0 + sm.TAP_HOLD_SECONDS
-        )
+        moves: list[tuple[int, int]] = []
+        sink._mouse_button = lambda which, down: True
+        sink._move_absolute = lambda x, y: moves.append((x, y)) or True
+        bounds = (100, 50, 1020, 650)
+        expected_x = 100 + round(920 * sm.CONTEXT_BUTTON_X)
+        expected_y = 50 + round(600 * sm.CONTEXT_BUTTON_Y)
+        with mock.patch.object(sm, "foreground_game_client", return_value=bounds), \
+                mock.patch.object(sm, "cursor_pos", return_value=(expected_x, expected_y)):
+            self._frame(sink, tapped=("context_exit",), now=1.0)
+        self.assertEqual(moves, [(expected_x, expected_y)])
+        # 同一帧内 click 队列已被消费，左键应处于按下等待释放的脉冲状态。
+        self.assertTrue(sink._left)
+        self.assertGreater(sink._left_pulse_until, 1.0)
 
     def test_rb_single_press_opens_star_sea(self):
         # 短按 RB 松开 -> F3；按住 RB 参与滚轮组合后松开不得补发 F3。
@@ -2868,10 +3089,12 @@ class SupplementSevenActionsTests(unittest.TestCase):
 
     def test_dpad_left_is_precision_plant_and_dpad_down_is_meal(self):
         # T 移到 ←；↓ 绑回 Z(hold)，短按/长按由游戏区分餐食与背包加餐。
+        # ← 现在与长按 build_toggle 共用，短按改为松开帧触发（与十字键↑同理）。
         self.assertEqual(DEFAULT_BINDINGS["precision_plant"], "dpad_left")
         self.assertEqual(DEFAULT_BINDINGS["meal"], "dpad_down")
         resolver = ChordResolver()
-        f = resolver.step(frozenset({Button.DPAD_LEFT}), DEFAULT_BINDINGS)
+        resolver.step(frozenset({Button.DPAD_LEFT}), DEFAULT_BINDINGS, now=0.0)
+        f = resolver.step(frozenset(), DEFAULT_BINDINGS, now=0.1)
         self.assertIn("precision_plant", f.tapped_actions)
         self.assertNotIn("emote", f.held_actions)
         resolver.step(frozenset(), DEFAULT_BINDINGS)
@@ -2893,6 +3116,61 @@ class SupplementSevenActionsTests(unittest.TestCase):
         self.assertIn("water_crop", f3.tapped_actions)
         self.assertNotIn("close_ui", f3.tapped_actions)
         self.assertNotIn("phone", f3.tapped_actions)
+
+    def test_rb_x_opens_bag_without_leaking_planting_star_sea(self):
+        # 精准种植底部背包=游戏 E；X 单键在 LB+X 挖土时被占用，
+        # 追加 RB+X 作为等价键，且不误触 RB 单键的星海唤舟。
+        self.assertEqual(DEFAULT_BINDINGS["bag"], "west|r1+west")
+        f = ChordResolver().step(
+            frozenset({Button.R1, Button.WEST}), DEFAULT_BINDINGS, now=0.0
+        )
+        self.assertIn("bag", f.tapped_actions)
+        self.assertNotIn("dig_soil", f.tapped_actions)
+        self.assertNotIn("star_sea", f.tapped_actions)
+
+    def test_lb_rb_x_only_opens_bag_in_both_modifier_orders(self):
+        for first, second in ((Button.L1, Button.R1), (Button.R1, Button.L1)):
+            with self.subTest(first=first.value, second=second.value):
+                resolver = ChordResolver()
+                resolver.step(frozenset({first}), DEFAULT_BINDINGS, now=0.0)
+                resolver.step(frozenset({first, second}), DEFAULT_BINDINGS, now=0.01)
+                f = resolver.step(
+                    frozenset({first, second, Button.WEST}), DEFAULT_BINDINGS, now=0.02
+                )
+                self.assertIn("bag", f.tapped_actions)
+                self.assertNotIn("dig_soil", f.tapped_actions)
+
+    def test_rapid_undo_taps_are_independent_key_presses(self):
+        from gamepad import sink as sm
+        sink = sm.InputSink()
+        events = []
+
+        def key(vk, down):
+            events.append((vk, down))
+            return True
+
+        sink._key = key
+        sink._mouse_button = lambda which, down: True
+        sink._move = lambda dx, dy: None
+        z_vk = sm.VK["Z"]
+        for t in (1.0, 1.03):
+            sink.apply_actions(
+                move_x=0, move_y=0, look_x=0, look_y=0,
+                held_actions=frozenset(), tapped_actions=frozenset({"build_undo"}),
+                allow_any_window=True, now=t,
+            )
+        for t in (1.06, 1.09, 1.14):
+            sink.apply_actions(
+                move_x=0, move_y=0, look_x=0, look_y=0,
+                held_actions=frozenset(), tapped_actions=frozenset(),
+                allow_any_window=True, now=t,
+            )
+        self.assertEqual(events.count((z_vk, True)), 2)
+        self.assertEqual(events.count((z_vk, False)), 2)
+        # 每组按下都必须在上一组松开之后。
+        first_up = events.index((z_vk, False))
+        second_down = events.index((z_vk, True), first_up + 1)
+        self.assertGreater(second_down, first_up)
 
     def test_each_planting_action_is_exclusive(self):
         for action_id, face in (("dig_soil", Button.WEST),
@@ -3154,6 +3432,55 @@ class MixedDevicesM1Tests(unittest.TestCase):
         transports = sorted(d.transport for d in devs)
         self.assertIn("winmm", transports)
         self.assertIn("hid", transports)
+
+    def test_winmm_uses_own_device_count_and_keeps_slot_five(self):
+        from gamepad.devices import GamepadManager
+        class B:
+            available = True
+            def device_count(self):
+                return 8
+            def probe(self, index):
+                return object() if index in (0, 5) else None
+            def caps(self, index):
+                return None
+        mgr = GamepadManager(xinput=self._xinput({0}), winmm=B())
+        devs = mgr.scan(pads=[])
+        # XInput 槽 0 与 WinMM 槽 0 视为同一设备只留 XInput；独立槽 5 必须保留。
+        self.assertEqual(
+            sorted((d.transport, d.index) for d in devs),
+            [("winmm", 5), ("xinput", 0)],
+        )
+
+    def test_dualsense_hid_and_winmm_dedup_by_identity(self):
+        pads = [
+            {"vid": 0x054C, "pid": 0x0CE6, "product": "DualSense", "path": r"\\?\hid#ds5"},
+        ]
+        devs = self._scan(set(), {0}, pads=pads)
+        hid_devices = [d for d in devs if d.transport == "hid"]
+        winmm_devices = [d for d in devs if d.transport == "winmm"]
+        self.assertEqual(len(hid_devices), 1)
+        self.assertEqual(winmm_devices, [], "同一 DualSense 不应再以 WinMM 独立设备出现")
+
+    def test_winmm_missing_axes_are_not_full_scale(self):
+        from types import SimpleNamespace
+        from gamepad.devices import JOYCAPS_HASZ, WinMMBackend
+        backend = WinMMBackend()
+        backend.probe = lambda index: SimpleNamespace(
+            dwXpos=512, dwYpos=512, dwZpos=128, dwRpos=32767,
+            dwUpos=32767, dwVpos=0, dwButtons=0, dwPOV=0xFFFF,
+        )
+        backend.caps = lambda index: SimpleNamespace(
+            wXmin=0, wXmax=1023, wYmin=0, wYmax=1023,
+            wZmin=0, wZmax=255, wRmin=0, wRmax=65535,
+            wUmin=0, wUmax=65535, wVmin=0, wVmax=65535,
+            wCaps=JOYCAPS_HASZ, szPname="Legacy Pad",
+        )
+        reading = backend.read(0)
+        self.assertTrue(reading.connected)
+        self.assertAlmostEqual(reading.left_x, 0.0009775, places=4)
+        self.assertEqual(reading.right_x, 0.0, "缺失右摇杆 X 轴不得解释为中位以外输入")
+        self.assertEqual(reading.right_y, 0.0, "缺失右摇杆 Y 轴不得解释为满量程")
+        self.assertEqual(reading.right_trigger, 0.0, "WinMM 无独立右扳机轴")
 
     def test_rescan_after_unplug_drops_winmm_device(self):
         """拔插：重新扫描时 WinMM 设备消失则不再列出。"""
@@ -3643,6 +3970,19 @@ class ClickSuppressTimingTests(unittest.TestCase):
         self.assertNotIn("confirm_click", t)
         self.assertFalse(self.sup.pending)
 
+    def test_interact_held_discards_click_immediately(self):
+        """F 交互生效（配肥 / 收获肥料）→ A 附带的左键点击同步丢弃。"""
+        t = self.sup.submit({"confirm_click"}, {"interact"}, True, 1.0)
+        self.assertNotIn("confirm_click", t)
+        self.assertFalse(self.sup.pending)
+
+    def test_press_a_then_interact_cancels_pending(self):
+        """先按 A 挂起，窗口内 F 交互生效 → 追溯取消，配肥不被左键打断。"""
+        self.sup.submit({"confirm_click"}, set(), True, 1.0)
+        t = self.sup.submit(set(), {"interact"}, True, 1.02)
+        self.assertNotIn("confirm_click", t)
+        self.assertFalse(self.sup.pending, "F 交互生效应取消待发点击")
+
     def test_bypass_passes_through(self):
         """菜单导航激活时透传，不改变其时序。"""
         t = self.sup.submit({"confirm_click"}, set(), True, 1.0, bypass=True)
@@ -3702,6 +4042,33 @@ class ClickSuppressTimingTests(unittest.TestCase):
                 self.assertFalse(out["touch_left_tap"], "先按 A 后按 RT，左键点击应被取消")
                 self.assertIn("use_tool", out["held_actions"], "RT 工具动作应正常保持")
 
+    def test_daemon_end_to_end_a_alone_f_interaction_has_no_click(self):
+        """端到端：单按 A 配肥时只发 F + Space，不再多发鼠标左键点击。"""
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("gamepad.daemon.game_status", return_value={}):
+            daemon = Daemon(
+                hub=Hub(), fps=120,
+                store=BindingStore(path=Path(tmp) / "bindings.json"),
+                config_store=ConfigStore(path=Path(tmp) / "config.json"),
+            )
+            daemon.devices = [Device(0, Kind.XBOX, "Fixture")]
+            daemon.engine.config.menu_navigation = False
+            daemon.manager.read = mock.Mock(return_value=Reading(connected=True))
+            daemon.sink = mock.Mock(active=True, last_send_ok=True)
+            with mock.patch("gamepad.daemon.time.monotonic") as clock:
+                clock.return_value = 10.0
+                daemon.manager.read.return_value = Reading(
+                    connected=True, pressed=frozenset({Button.SOUTH})
+                )
+                daemon.step(0.01)
+                out = daemon.sink.apply_actions.call_args.kwargs
+                self.assertIn("interact", out["held_actions"], "F 交互应正常发出")
+                self.assertIn("vault", out["held_actions"], "Space 仍照常叠加")
+                self.assertNotIn("confirm_click", out["tapped_actions"])
+                self.assertFalse(out["touch_left_tap"], "配肥 / 收获肥料不应被左键打断")
+
 
 class ConfigPersistenceTests(unittest.TestCase):
     """P2-1：扳机迟滞参数可持久化，且不碰截屏菜单导航开关。"""
@@ -3724,25 +4091,27 @@ class ConfigPersistenceTests(unittest.TestCase):
             self.assertEqual(loaded.trigger_release, 0.3)
             self.assertEqual(loaded.trigger_min_hold, 0.2)
 
-    def test_menu_navigation_never_persisted(self):
-        """截屏菜单导航是未完成功能：开关不写盘、不从盘加载。"""
+    def test_menu_navigation_preserves_explicit_preference(self):
+        """旧配置保持默认关闭，已选择的开关状态在重启后保留。"""
         import json
         import tempfile
         from pathlib import Path
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "config.json"
             store = ConfigStore(path=path)
-            cfg = EngineConfig()
+            path.write_text(json.dumps({"trigger_release": 0.25}), encoding="utf-8")
+            cfg = store.load(EngineConfig())
+            self.assertFalse(cfg.menu_navigation)
             cfg.update({"menu_navigation": True, "trigger_release": 0.25})
             store.save(cfg)
             payload = json.loads(path.read_text(encoding="utf-8"))
-            self.assertNotIn("menu_navigation", payload)
+            self.assertIs(payload["menu_navigation"], True)
             self.assertEqual(payload["trigger_release"], 0.25)
-            # 即便磁盘里有人手写了该键，加载也必须忽略
-            payload["menu_navigation"] = True
-            path.write_text(json.dumps(payload), encoding="utf-8")
             loaded = store.load(EngineConfig())
-            self.assertFalse(loaded.menu_navigation)
+            self.assertTrue(loaded.menu_navigation)
+            loaded.update({"menu_navigation": False})
+            store.save(loaded)
+            self.assertFalse(store.load(EngineConfig()).menu_navigation)
 
     def test_bad_json_falls_back_to_defaults(self):
         import tempfile
@@ -3765,12 +4134,324 @@ class ConfigPersistenceTests(unittest.TestCase):
             self.assertEqual(reloaded.trigger_min_hold, 0.3)
 
     def test_ui_has_trigger_controls(self):
-        from pathlib import Path
-        html = (Path(__file__).resolve().parent.parent / "ui" / "index.html").read_text(encoding="utf-8")
+        html = workbench_source()
         for token in ("cfgTrigRel", "cfgTrigHold", "trigger_release", "trigger_min_hold", "config.json"):
             self.assertIn(token, html)
         # 菜单导航控件保持原样（本次未改）
         self.assertIn("cfgMenuNavigation", html)
+
+
+class PersistentPathTests(unittest.TestCase):
+    """打包版配置路径：多 exe 副本共用一份，旧配置自动迁移且不丢。"""
+
+    def _paths(self, temp: str):
+        from gamepad import storage_paths
+
+        exe_dir = Path(temp) / "app"
+        local = Path(temp) / "localappdata"
+        exe_dir.mkdir()
+        local.mkdir()
+        return storage_paths, exe_dir, local
+
+    def test_source_run_keeps_project_root(self):
+        from gamepad import storage_paths
+
+        with mock.patch.object(sys, "frozen", False, create=True):
+            expected = Path(storage_paths.__file__).resolve().parent.parent / "bindings.json"
+            self.assertEqual(storage_paths.persistent_path("bindings.json"), expected)
+
+    def test_frozen_uses_user_data_dir_and_migrates_legacy_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            storage_paths, exe_dir, local = self._paths(temp)
+            legacy = exe_dir / "bindings.json"
+            legacy.write_text('{"bindings": {"bag": "south"}}', encoding="utf-8")
+            with mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(sys, "executable", str(exe_dir / "PetitPad.exe")), \
+                    mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local)}):
+                target = storage_paths.persistent_path("bindings.json")
+                self.assertEqual(target, local / storage_paths.APP_DIR_NAME / "bindings.json")
+                self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["bindings"]["bag"], "south")
+                # 旧文件保留，避免其它副本仍在用时突然丢配置。
+                self.assertTrue(legacy.is_file())
+
+    def test_frozen_never_overwrites_existing_new_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            storage_paths, exe_dir, local = self._paths(temp)
+            legacy = exe_dir / "config.json"
+            legacy.write_text('{"v": "old"}', encoding="utf-8")
+            target_dir = local / storage_paths.APP_DIR_NAME
+            target_dir.mkdir()
+            target = target_dir / "config.json"
+            target.write_text('{"v": "new"}', encoding="utf-8")
+            with mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(sys, "executable", str(exe_dir / "PetitPad.exe")), \
+                    mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local)}):
+                self.assertEqual(storage_paths.persistent_path("config.json"), target)
+                self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["v"], "new")
+
+    def test_frozen_falls_back_to_exe_dir_when_user_dir_unusable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            storage_paths, exe_dir, local = self._paths(temp)
+            # LOCALAPPDATA 指向一个文件而不是目录：mkdir 必然失败。
+            blocked = local / "not-a-dir"
+            blocked.write_text("", encoding="utf-8")
+            with mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(sys, "executable", str(exe_dir / "PetitPad.exe")), \
+                    mock.patch.dict(os.environ, {"LOCALAPPDATA": str(blocked)}):
+                self.assertEqual(
+                    storage_paths.persistent_path("bindings.json"),
+                    exe_dir / "bindings.json",
+                )
+
+    def test_all_three_configs_share_one_user_dir(self):
+        with tempfile.TemporaryDirectory() as temp:
+            storage_paths, exe_dir, local = self._paths(temp)
+            with mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(sys, "executable", str(exe_dir / "PetitPad.exe")), \
+                    mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local)}):
+                paths = [storage_paths.persistent_path(name)
+                         for name in ("bindings.json", "config.json", "haptics.json")]
+            self.assertTrue(all(p.parent == local / storage_paths.APP_DIR_NAME for p in paths))
+            self.assertEqual(len({p.name for p in paths}), 3)
+
+
+class BindingMigrationTests(unittest.TestCase):
+    """1.3.1 → 1.3.2 键位存档迁移。"""
+
+    def test_new_install_uses_v2_defaults(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            store = BindingStore(path=Path(tmp) / "bindings.json")
+            self.assertEqual(store.bindings["close_ui"], "")
+            self.assertEqual(store.bindings["context_exit"], "east")
+            self.assertEqual(store.bindings["phone"], "east")
+
+    def test_legacy_upgrade_clears_close_ui_and_keeps_custom(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bindings.json"
+            legacy = {
+                "bindings": {
+                    "close_ui": "east",
+                    "phone": "east",
+                    "bag": "back",
+                    "map": "",
+                }
+            }
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            store = BindingStore(path=path)
+            self.assertEqual(store.bindings["close_ui"], "")
+            self.assertEqual(store.bindings["context_exit"], "east")
+            self.assertEqual(store.bindings["phone"], "east")
+            self.assertEqual(store.bindings["bag"], "back")
+            self.assertEqual(store.bindings["map"], "")
+            resolver = ChordResolver()
+            resolver.step(frozenset({Button.EAST}), store.bindings, now=0.0)
+            frame = resolver.step(frozenset(), store.bindings, now=0.1)
+            self.assertIn("context_exit", frame.tapped_actions)
+            self.assertNotIn("close_ui", frame.tapped_actions)
+            # 迁移后重新写盘再启动，结果稳定。
+            store.save()
+            again = BindingStore(path=path)
+            self.assertEqual(again.bindings["close_ui"], "")
+            self.assertEqual(again.bindings["context_exit"], "east")
+            self.assertEqual(again.bindings["bag"], "back")
+
+    def test_existing_v2_config_is_untouched(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bindings.json"
+            current = {
+                "schema": 2,
+                "bindings": {"close_ui": "start", "phone": "east", "context_exit": "east"},
+            }
+            path.write_text(json.dumps(current), encoding="utf-8")
+            store = BindingStore(path=path)
+            self.assertEqual(store.bindings["close_ui"], "start")
+            self.assertEqual(store.bindings["context_exit"], "east")
+
+
+class HidTimeoutAndReleaseTests(unittest.TestCase):
+    """HID 数据过期、失焦与松键重试的回归。"""
+
+    def _daemon(self):
+        import tempfile
+        from pathlib import Path
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch("gamepad.daemon.game_status", return_value={}):
+            daemon = Daemon(
+                hub=Hub(), fps=120,
+                store=BindingStore(path=Path(tmp.name) / "bindings.json"),
+                config_store=ConfigStore(path=Path(tmp.name) / "config.json"),
+            )
+        daemon.devices = [Device(0, Kind.XBOX, "Fixture")]
+        daemon.engine.config.menu_navigation = False
+        daemon.manager.read = mock.Mock(return_value=Reading(connected=True))
+        daemon.sink = mock.Mock(active=True, last_send_ok=True)
+        return daemon
+
+    def test_data_ok_false_cancels_sequence_and_requires_release(self):
+        daemon = self._daemon()
+        pressed = frozenset({Button.EAST, Button.L1, Button.DPAD_UP})
+        with mock.patch("gamepad.daemon.time.monotonic") as clock:
+            clock.return_value = 10.0
+            # 第一帧有效：B(场景点击) / LB(冲刺) / ↑(地图) 正常触发。
+            daemon.manager.read.return_value = Reading(connected=True, pressed=pressed)
+            daemon.step(0.01)
+            daemon.sink.apply_actions.reset_mock()
+            # 第二帧 HID 超时：不得发送任何动作。
+            daemon.manager.read.return_value = Reading(
+                connected=True, pressed=pressed, data_ok=False
+            )
+            daemon.step(0.01)
+            self.assertFalse(daemon.sink.apply_actions.called)
+            # 第三帧恢复但三个键仍物理按住：必须先释放再重新按下，不得触发。
+            daemon.manager.read.return_value = Reading(connected=True, pressed=pressed)
+            daemon.step(0.01)
+            out = daemon.sink.apply_actions.call_args.kwargs
+            for action in ("context_exit", "star_sea", "map", "sprint"):
+                self.assertNotIn(action, out["held_actions"] | out["tapped_actions"])
+            self.assertFalse(out["touch_left_tap"])
+            # 松开后再次按下才恢复。
+            daemon.manager.read.return_value = Reading(connected=True)
+            daemon.step(0.01)
+            daemon.manager.read.return_value = Reading(connected=True, pressed=pressed)
+            daemon.step(0.01)
+            out = daemon.sink.apply_actions.call_args.kwargs
+            # LB 此时是组合修饰键，会走星湾 / 浇水；但至少确认新按键已恢复响应。
+            self.assertIn("starbay", out["tapped_actions"])
+            self.assertIn("water_crop", out["tapped_actions"])
+
+    def test_capture_end_requires_release_before_game_action(self):
+        daemon = self._daemon()
+        north = frozenset({Button.NORTH})
+        daemon._last_pressed = north
+        daemon.set_capture(True)
+        self.assertTrue(daemon.hub.snapshot()["capture_active"])
+        daemon.set_capture(False)
+        self.assertFalse(daemon.hub.snapshot()["capture_active"])
+        with mock.patch("gamepad.daemon.time.monotonic") as clock:
+            clock.return_value = 30.0
+            daemon.manager.read.return_value = Reading(connected=True, pressed=north)
+            daemon.step(0.01)
+            out = daemon.sink.apply_actions.call_args.kwargs
+            self.assertNotIn("planet_build", out["tapped_actions"])
+            daemon.manager.read.return_value = Reading(connected=True)
+            daemon.step(0.01)
+            daemon.manager.read.return_value = Reading(connected=True, pressed=north)
+            daemon.step(0.01)
+            out = daemon.sink.apply_actions.call_args.kwargs
+            self.assertIn("planet_build", out["tapped_actions"])
+
+    def test_pause_then_resume_requires_release(self):
+        daemon = self._daemon()
+        daemon._last_pressed = frozenset({Button.EAST})
+        daemon.set_enabled(False)
+        daemon.set_enabled(True)
+        with mock.patch("gamepad.daemon.time.monotonic") as clock:
+            clock.return_value = 20.0
+            daemon.manager.read.return_value = Reading(
+                connected=True, pressed=frozenset({Button.EAST})
+            )
+            daemon.step(0.01)
+            out = daemon.sink.apply_actions.call_args.kwargs
+            self.assertNotIn("context_exit", out["tapped_actions"])
+            daemon.manager.read.return_value = Reading(connected=True)
+            daemon.step(0.01)
+            daemon.manager.read.return_value = Reading(
+                connected=True, pressed=frozenset({Button.EAST})
+            )
+            daemon.step(0.01)
+            # 短按 B 在松开帧触发。
+            daemon.manager.read.return_value = Reading(connected=True)
+            daemon.step(0.01)
+            out = daemon.sink.apply_actions.call_args.kwargs
+            self.assertIn("context_exit", out["tapped_actions"])
+
+    def test_release_retry_uses_pending_state_not_active_flag(self):
+        from gamepad import sink as sm
+        sink = sm.InputSink()
+        sink._keys = {sm.VK["ESC"]}
+        sink._left = True
+        sink.active = False
+        events = []
+
+        def mouse_button(which, down):
+            events.append((which, down))
+            return True
+
+        sink._mouse_button = mouse_button
+        sink._key = lambda vk, down: events.append(("key", vk, down)) or True
+        # active=False 仍必须按 pending 状态重试松键。
+        with mock.patch.object(sm, "is_game_foreground", return_value=False):
+            sink.apply_actions(
+                move_x=0, move_y=0, look_x=0, look_y=0,
+                held_actions=frozenset(), tapped_actions=frozenset(),
+                now=1.0,
+            )
+        self.assertIn(("key", sm.VK["ESC"], False), events)
+        self.assertIn(("left", False), events)
+        self.assertFalse(sink.has_pending_release())
+
+    def test_absolute_move_maps_negative_virtual_desktop_origin(self):
+        from gamepad import sink as sm
+        sink = sm.InputSink()
+        sent = []
+        sink._send = lambda item: sent.append(item) or True
+        with mock.patch.object(sm, "virtual_desktop", return_value=(-1920, 0, 3840, 1080)):
+            self.assertTrue(sink._move_absolute(0, 100))
+        item = sent[0]
+        nx = round(1920 * 65535 / 3839)
+        ny = round(100 * 65535 / 1079)
+        self.assertEqual((item.mi.dx, item.mi.dy), (nx, ny))
+        self.assertEqual(item.mi.dwFlags, sm.MOUSEEVENTF_MOVE | sm.MOUSEEVENTF_ABSOLUTE)
+
+    def test_context_click_uses_secondary_monitor_bounds(self):
+        from gamepad import sink as sm
+        sink = sm.InputSink()
+        moves = []
+        sink._move_absolute = lambda x, y: moves.append((x, y)) or True
+        bounds = (-1900, -100, -100, 500)
+        with mock.patch.object(sm, "foreground_game_client", return_value=bounds):
+            sink._click_context_button()
+        expected_x = -1900 + round(1800 * sm.CONTEXT_BUTTON_X)
+        expected_y = -100 + round(600 * sm.CONTEXT_BUTTON_Y)
+        self.assertEqual(moves, [(expected_x, expected_y)])
+        self.assertEqual(sink._context_click_target, (bounds, expected_x, expected_y))
+
+    def test_context_click_cancelled_if_window_or_cursor_changed(self):
+        from gamepad import sink as sm
+        sink = sm.InputSink()
+        bounds = (100, 50, 1020, 650)
+        sink._context_click_target = (bounds, 670, 70)
+        sink._left_clicks_pending = 1
+        sink._mouse_button = mock.Mock(return_value=True)
+        # 光标被挪走：取消，不发送左键按下。
+        with mock.patch.object(sm, "foreground_game_client", return_value=bounds), \
+                mock.patch.object(sm, "cursor_pos", return_value=(300, 300)):
+            sink._sync_mouse_clicks("left", 1.2, False)
+        self.assertFalse(sink._mouse_button.called)
+        self.assertEqual(sink._left_clicks_pending, 0)
+        self.assertIsNone(sink._context_click_target)
+
+    def test_keyup_failure_then_success_keeps_state_consistent(self):
+        from gamepad import sink as sm
+        sink = sm.InputSink()
+        sink._keys = {sm.VK["ESC"]}
+        sink._key = mock.Mock(return_value=False)
+        sink.release_all()
+        self.assertEqual(sink._keys, {sm.VK["ESC"]})
+        self.assertTrue(sink.has_pending_release())
+        sink._key = mock.Mock(return_value=True)
+        sink.release_all()
+        self.assertEqual(sink._keys, set())
+        self.assertFalse(sink.has_pending_release())
 
 
 if __name__ == "__main__":

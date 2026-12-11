@@ -1,0 +1,43 @@
+"""Verify the capabilities of a freshly built PetitPad EXE without starting it."""
+from __future__ import annotations
+
+import argparse
+import dis
+from pathlib import Path
+
+from PyInstaller.archive.readers import CArchiveReader
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("exe", type=Path)
+    parser.add_argument("variant", choices=("full", "lite"))
+    args = parser.parse_args()
+    expected = args.variant == "full"
+
+    archive = CArchiveReader(str(args.exe))
+    required_assets = {"ui/index.html", "ui/workbench.css", "ui/workbench-api.js", "ui/workbench.js"}
+    missing = required_assets - {name.replace("\\", "/") for name in archive.toc}
+    if missing:
+        parser.error(f"missing workbench assets: {', '.join(sorted(missing))}")
+    pyz = archive.open_embedded_archive("PYZ.pyz")
+    code = pyz.extract("gamepad.menu_navigation")
+    if code is None:
+        parser.error("the menu navigation module is missing")
+    instructions = list(dis.get_instructions(code))
+    availability = [
+        previous.argval
+        for previous, current in zip(instructions, instructions[1:])
+        if current.opname == "STORE_NAME" and current.argval == "AVAILABLE"
+        and previous.opname == "LOAD_CONST"
+    ]
+    if len(availability) != 1 or availability[0] is not expected:
+        parser.error(f"unexpected menu navigation flag for the {args.variant} bundle")
+    if ("PIL.ImageGrab" in pyz.toc) != expected:
+        parser.error(f"unexpected screenshot dependency for the {args.variant} bundle")
+
+    print(f"[PetitPad] Verified {args.variant} bundle: menu_nav_available={str(expected).lower()}")
+
+
+if __name__ == "__main__":
+    main()

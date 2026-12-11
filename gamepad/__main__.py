@@ -14,7 +14,9 @@ import time
 import urllib.request
 from pathlib import Path
 
+from . import __version__
 from .daemon import Daemon, Hub
+from .engine import ConfigStore, EngineConfig
 from .sink import is_admin
 from .tray import TrayIcon, default_icon_path
 from .ui import build_fingerprint, serve
@@ -129,7 +131,21 @@ def main() -> None:
     parser.add_argument("--no-ui", action="store_true", help="只运行适配，不启动界面")
     parser.add_argument("--open", action="store_true", help="启动后自动打开界面")
     parser.add_argument("--admin", action="store_true", help="以管理员权限重启（供高权限游戏窗口使用）")
+    parser.add_argument("--build-info", type=Path, metavar="FILE", help="写入构建与菜单功能信息后退出")
     args = parser.parse_args()
+
+    if args.build_info:
+        status = Hub().snapshot()
+        config = ConfigStore().load(EngineConfig())
+        info = {
+            "version": __version__,
+            "build_id": status["build_id"],
+            "menu_nav_available": status["menu_nav_available"],
+            "menu_navigation": config.menu_navigation and status["menu_nav_available"],
+        }
+        with args.build_info.open("x", encoding="utf-8") as output:
+            json.dump(info, output, ensure_ascii=False, indent=2)
+        return
 
     if args.admin and sys.platform == "win32" and not is_admin():
         _relaunch_as_admin()

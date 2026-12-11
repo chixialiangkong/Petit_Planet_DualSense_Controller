@@ -8,15 +8,10 @@ import tempfile
 from pathlib import Path
 
 from .bindings import ACTIONS_BY_ID
+from .storage_paths import persistent_path
 
 
-def _default_store_path() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "haptics.json"
-    return Path(__file__).resolve().parent.parent / "haptics.json"
-
-
-DEFAULT_HAPTIC_PATH = _default_store_path()
+DEFAULT_HAPTIC_PATH = persistent_path("haptics.json")
 
 # 旧版「动作 -> 震动」触发集合。默认留空：A 键同时代表交互/确认/跳跃，
 # 若按动作触发就会「一按 A 就震」。现在改由 haptic_runtime 按游戏情境判定事件。

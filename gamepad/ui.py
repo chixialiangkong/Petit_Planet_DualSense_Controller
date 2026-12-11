@@ -28,6 +28,11 @@ def _resolve_ui_dir() -> Path:
 
 
 UI_DIR = _resolve_ui_dir()
+UI_ASSET_TYPES = {
+    "/workbench.css": "text/css; charset=utf-8",
+    "/workbench-api.js": "text/javascript; charset=utf-8",
+    "/workbench.js": "text/javascript; charset=utf-8",
+}
 
 
 @lru_cache(maxsize=1)
@@ -284,6 +289,12 @@ class _Handler(BaseHTTPRequestHandler):
                 html = html.replace("<!--BOOT-->", f"<script>window.__BOOT__={boot};</script>")
                 self._write(200, html.encode("utf-8"), "text/html; charset=utf-8")
                 return
+        content_type = UI_ASSET_TYPES.get(path)
+        if content_type:
+            target = UI_DIR / path[1:]
+            if target.is_file():
+                self._write(200, target.read_bytes(), content_type)
+                return
         self._write(404, b"not found", "text/plain; charset=utf-8")
 
     def do_POST(self) -> None:  # noqa: N802
@@ -367,8 +378,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/bindings":
             bindings_patch = payload.get("bindings") if isinstance(payload.get("bindings"), dict) else None
             swipes_patch = payload.get("touchpad_swipes") if isinstance(payload.get("touchpad_swipes"), dict) else None
+            build_patch = payload.get("build_overrides") if isinstance(payload.get("build_overrides"), dict) else None
             try:
-                data = self.hub.update_bindings(bindings_patch, swipes_patch)
+                data = self.hub.update_bindings(bindings_patch, swipes_patch, build_patch)
             except ValueError as exc:
                 snap = self.hub.snapshot()
                 self._json(
@@ -376,6 +388,7 @@ class _Handler(BaseHTTPRequestHandler):
                         "ok": False,
                         "error": str(exc),
                         "bindings": snap.get("bindings", {}),
+                        "build_overrides": snap.get("build_overrides", {}),
                         "touchpad_swipes": snap.get("touchpad_swipes", {}),
                     },
                     code=400,
@@ -388,6 +401,7 @@ class _Handler(BaseHTTPRequestHandler):
                         "ok": False,
                         "error": f"保存改键失败：{exc}",
                         "bindings": snap.get("bindings", {}),
+                        "build_overrides": snap.get("build_overrides", {}),
                         "touchpad_swipes": snap.get("touchpad_swipes", {}),
                     },
                     code=500,
@@ -406,6 +420,7 @@ class _Handler(BaseHTTPRequestHandler):
                         "ok": False,
                         "error": f"重置改键失败：{exc}",
                         "bindings": snap.get("bindings", {}),
+                        "build_overrides": snap.get("build_overrides", {}),
                         "touchpad_swipes": snap.get("touchpad_swipes", {}),
                     },
                     code=500,

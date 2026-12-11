@@ -13,6 +13,7 @@ import tempfile
 from pathlib import Path
 
 from .model import Button, Kind, Reading
+from .storage_paths import persistent_path
 
 DEADZONE_LEFT = 0.18
 DEADZONE_RIGHT = 0.12
@@ -156,19 +157,7 @@ class EngineConfig:
         }
 
 
-def _default_config_path() -> Path:
-    """与 bindings.json / haptics.json 同目录，打包后放在 exe 旁边。"""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "config.json"
-    return Path(__file__).resolve().parent.parent / "config.json"
-
-
-DEFAULT_CONFIG_PATH = _default_config_path()
-
-# 不落盘的字段：截屏菜单导航属于未完成功能，默认关闭且状态只保留在内存，
-# 避免把半成品开关写进配置影响后续调试 / 用户升级后的默认行为。
-CONFIG_VOLATILE_KEYS = frozenset({"menu_navigation"})
-
+DEFAULT_CONFIG_PATH = persistent_path("config.json")
 
 class ConfigStore:
     """手感配置的 JSON 持久化：原子写入，坏文件回退默认值。
@@ -193,7 +182,7 @@ class ConfigStore:
         # update() 内部已逐字段吞掉非法值，这里再兜一层：任何意外都整份回退默认，
         # 绝不让坏 config.json 变成启动崩溃。
         try:
-            config.update({k: v for k, v in raw.items() if k not in CONFIG_VOLATILE_KEYS})
+            config.update(raw)
         except (TypeError, ValueError, AttributeError):
             return EngineConfig()
         return config
@@ -201,8 +190,7 @@ class ConfigStore:
     def save(self, config: EngineConfig) -> None:
         if not self.path:
             return
-        payload = {k: v for k, v in config.as_dict().items() if k not in CONFIG_VOLATILE_KEYS}
-        encoded = json.dumps(payload, ensure_ascii=False, indent=2)
+        encoded = json.dumps(config.as_dict(), ensure_ascii=False, indent=2)
         tmp_path: str | None = None
         try:
             # 自定义路径可能指向尚不存在的子目录，先确保父目录存在，

@@ -1,7 +1,6 @@
 package com.petitpad.gamepad;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.hardware.input.InputManager;
 import android.os.Build;
 import android.os.SystemClock;
@@ -37,11 +36,6 @@ import java.util.Set;
  * - SharedPreferences 本地持久化自定义按键与参数
  */
 public final class PadState {
-
-    private static final String PREFS_NAME = "petitpad_prefs";
-    private static final String KEY_BINDINGS = "bindings_json";
-    private static final String KEY_SWIPES = "swipes_json";
-    private static final String KEY_CONFIG = "config_json";
 
     private static final int SONY_VID = 0x054C;
     private static final int NINTENDO_VID = 0x057E;
@@ -302,7 +296,7 @@ public final class PadState {
     }
 
     private final Context appContext;
-    private final SharedPreferences prefs;
+    private final PadPreferences preferences;
 
     private boolean enabled = true;
     private boolean captureActive = false;
@@ -336,11 +330,7 @@ public final class PadState {
     private String targetPackage = "";
     private boolean autoAltMouseMode = false;
 
-    // ChordResolver 状态
-    private final Set<String> prevPressed = new HashSet<>();
-    private final Set<String> modifierUsed = new HashSet<>();
-    private final Set<String> consumedKeys = new HashSet<>();
-    private final Set<String> activeChords = new HashSet<>();
+    private final PadChordResolver chordResolver = new PadChordResolver();
 
     // Touchpad 状态机
     private String touchpadMode = "gesture";
@@ -357,9 +347,10 @@ public final class PadState {
 
     private PadState(Context ctx) {
         this.appContext = ctx;
-        this.prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        this.preferences = new PadPreferences(ctx);
         resetDefaultsInMemory();
-        loadFromPrefs();
+        preferences.load(bindings, touchpadSwipes, ACTIONS_BY_ID.keySet(), this::applyConfigPatchLocked);
+        sanitizeIncompatibleBindings(bindings);
         scanDevices();
     }
 
@@ -375,55 +366,9 @@ public final class PadState {
         touchpadSwipes.put("right", "memo");
     }
 
-    private void loadFromPrefs() {
-        try {
-            String rawB = prefs.getString(KEY_BINDINGS, null);
-            if (rawB != null) {
-                JSONObject obj = new JSONObject(rawB);
-                Iterator<String> it = obj.keys();
-                while (it.hasNext()) {
-                    String k = it.next();
-                    if (ACTIONS_BY_ID.containsKey(k)) {
-                        bindings.put(k, normalizeChord(obj.optString(k, "")));
-                    }
-                }
-            }
-            String rawS = prefs.getString(KEY_SWIPES, null);
-            if (rawS != null) {
-                JSONObject obj = new JSONObject(rawS);
-                for (String dir : new String[]{"up", "down", "left", "right"}) {
-                    if (obj.has(dir)) {
-                        String val = obj.optString(dir, "");
-                        if (val.isEmpty() || ACTIONS_BY_ID.containsKey(val)) {
-                            touchpadSwipes.put(dir, val);
-                        }
-                    }
-                }
-            }
-            String rawC = prefs.getString(KEY_CONFIG, null);
-            if (rawC != null) {
-                applyConfigPatchLocked(new JSONObject(rawC));
-            }
-        } catch (Exception ignored) {
-        }
-        sanitizeIncompatibleBindings(bindings);
-    }
-
     private void saveToPrefsLocked() {
         try {
-            JSONObject bObj = new JSONObject();
-            for (Map.Entry<String, String> e : bindings.entrySet()) {
-                bObj.put(e.getKey(), e.getValue());
-            }
-            JSONObject sObj = new JSONObject();
-            for (Map.Entry<String, String> e : touchpadSwipes.entrySet()) {
-                sObj.put(e.getKey(), e.getValue());
-            }
-            prefs.edit()
-                    .putString(KEY_BINDINGS, bObj.toString())
-                    .putString(KEY_SWIPES, sObj.toString())
-                    .putString(KEY_CONFIG, configToJsonLocked().toString())
-                    .apply();
+            preferences.save(bindings, touchpadSwipes, configToJsonLocked());
         } catch (Exception ignored) {
         }
     }
@@ -906,102 +851,13 @@ public final class PadState {
     }
 
     public synchronized ActionFrame stepResolver() {
-        Set<String> pressed = new HashSet<>(pressedButtons);
-        Set<String> justPressed = new HashSet<>(pressed);
-        justPressed.removeAll(prevPressed);
-        Set<String> justReleased = new HashSet<>(prevPressed);
-        justReleased.removeAll(pressed);
-
-        consumedKeys.removeAll(justReleased);
-
-        List<String[]> chords = new ArrayList<>();
-        List<String[]> singles = new ArrayList<>();
-        Set<String> modifiers = new HashSet<>();
-
-        for (Map.Entry<String, String> entry : bindings.entrySet()) {
-            String actId = entry.getKey();
-            String norm = normalizeChord(entry.getValue());
-            if (norm.isEmpty() || !ACTIONS_BY_ID.containsKey(actId)) {
-                continue;
-            }
-            int plus = norm.indexOf('+');
-            if (plus > 0) {
-                String mod = norm.substring(0, plus);
-                String key = norm.substring(plus + 1);
-                chords.add(new String[]{actId, mod, key});
-                modifiers.add(mod);
-            } else {
-                singles.add(new String[]{actId, norm});
-            }
-        }
-
-        Set<String> held = new HashSet<>();
-        Set<String> tapped = new HashSet<>();
-        Set<String> nextActiveChords = new HashSet<>();
-
-        for (String[] c : chords) {
-            String actId = c[0], mod = c[1], key = c[2];
-            ActionSpec spec = ACTIONS_BY_ID.get(actId);
-            if (pressed.contains(mod) && pressed.contains(key)) {
-                modifierUsed.add(mod);
-                consumedKeys.add(key);
-                nextActiveChords.add(actId);
-                if ("hold".equals(spec.mode)) {
-                    held.add(actId);
-                } else if (!activeChords.contains(actId)) {
-                    tapped.add(actId);
-                }
-            }
-        }
-
-        activeChords.clear();
-        activeChords.addAll(nextActiveChords);
-
-        for (String[] s : singles) {
-            String actId = s[0], key = s[1];
-            ActionSpec spec = ACTIONS_BY_ID.get(actId);
-            if (modifiers.contains(key)) {
-                if ("hold".equals(spec.mode)) {
-                    if (pressed.contains(key) && !modifierUsed.contains(key)) {
-                        held.add(actId);
-                    }
-                } else {
-                    if (justReleased.contains(key) && !modifierUsed.contains(key)) {
-                        tapped.add(actId);
-                    }
-                }
-                continue;
-            }
-            if (consumedKeys.contains(key)) {
-                continue;
-            }
-            if ("hold".equals(spec.mode)) {
-                if (pressed.contains(key)) {
-                    held.add(actId);
-                }
-            } else {
-                if (justPressed.contains(key)) {
-                    tapped.add(actId);
-                }
-            }
-        }
-
-        modifierUsed.removeAll(justReleased);
-        prevPressed.clear();
-        prevPressed.addAll(pressed);
-
+        ActionFrame frame = chordResolver.step(pressedButtons, bindings, ACTIONS_BY_ID);
         activeActions.clear();
-        activeActions.addAll(held);
-        activeActions.addAll(tapped);
-
+        activeActions.addAll(frame.heldActions);
+        activeActions.addAll(frame.tappedActions);
         activeModifiers.clear();
-        for (String m : modifiers) {
-            if (pressed.contains(m)) {
-                activeModifiers.add(m);
-            }
-        }
-
-        return new ActionFrame(held, tapped, new HashSet<>(activeModifiers));
+        activeModifiers.addAll(frame.activeModifiers);
+        return frame;
     }
 
     public synchronized TouchpadEvent stepTouchpad() {
@@ -1233,10 +1089,7 @@ public final class PadState {
     }
 
     private void resetResolverLocked() {
-        prevPressed.clear();
-        modifierUsed.clear();
-        consumedKeys.clear();
-        activeChords.clear();
+        chordResolver.reset();
         activeActions.clear();
         activeModifiers.clear();
     }

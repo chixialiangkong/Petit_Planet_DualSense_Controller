@@ -5,7 +5,7 @@
 
 接口与原模块完全一致，daemon.py 无需改动即可 import。所有方法都是安全 no-op：
 - MenuCapture.sample() 永远把 latest 置 None → daemon 的 menu_active 恒为 False；
-- MenuSelection.step() 永远返回 (None, False) → 不移动光标、不点击。
+- MenuSelection.step() 永远返回 (None, False, 0) → 不移动光标、不点击、不滚动。
 
 打包脚本 scripts/build_clean.ps1 会在打包前把本文件复制成 gamepad/menu_navigation.py，
 打包完成（无论成功失败）后用备份还原原文件。用户源码里的半成品保持原样。
@@ -27,6 +27,7 @@ AVAILABLE = False
 class MenuLayout:
     kind: str = ""
     rows: tuple = ()
+    categories: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -42,8 +43,10 @@ class MenuCapture:
 
     def __init__(self) -> None:
         self.latest: MenuFrame | None = None
+        self.bag_seen: MenuFrame | None = None
+        self.scroll_preview: MenuFrame | None = None
 
-    def sample(self, enabled: bool) -> None:
+    def sample(self, enabled: bool, scroll=None) -> None:
         self.latest = None
 
 
@@ -56,5 +59,15 @@ class MenuSelection:
     def reset(self) -> None:
         self.kind = ""
 
+    def cancel_confirm(self) -> None:
+        pass
+
+    @property
+    def scroll_reference(self) -> None:
+        return None
+
+    def preview_scroll_position(self, frame: MenuFrame, now: float, *, fast: bool = False) -> None:
+        return None
+
     def step(self, *args, **kwargs):
-        return None, False
+        return None, False, 0

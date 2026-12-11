@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .model import Button
+from .storage_paths import persistent_path
 
 
 class BindingValidationError(ValueError):
@@ -28,13 +29,10 @@ class BindingSaveError(OSError):
     """改键配置写入磁盘失败。"""
 
 
-def _default_store_path() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "bindings.json"
-    return Path(__file__).resolve().parent.parent / "bindings.json"
+DEFAULT_STORE_PATH = persistent_path("bindings.json")
 
-
-DEFAULT_STORE_PATH = _default_store_path()
+# 键位存档格式版本：v2 起 B 键拆成「短按场景按钮 + 长按手机」，close_ui 默认解绑。
+BINDINGS_SCHEMA_VERSION = 2
 
 # 长按判定阈值（秒）：同一物理键上「短按 tap」与「长按 long」的分界。
 # 游戏本体也有「长按触发阈值(秒)」配置（global-metadata.dat 明文），但本地读不到具体值，
@@ -81,9 +79,12 @@ ACTION_CATALOG: tuple[ActionSpec, ...] = (
     ActionSpec("confirm_click", "确认点击", "core", "mouse_left", "鼠标左键", "tap", "south"),
     # 跳跃/翻越归到 A 键：与交互(F)、确认点击(鼠标左键) 同键。
     ActionSpec("vault", "翻越 / 跳跃", "core", "SPACE", "Space", "hold", "south"),
-    # 手机 / 退出 / 取消 三语义叠加在 B(○)：close_ui 与 phone 输出同为 ESC，
-    # 同帧只发一次 Esc，由游戏当前状态决定关界面还是开手机（用户指定的叠加）。
-    ActionSpec("close_ui", "关闭当前界面 / 取消", "core", "ESC", "Esc", "tap", "east"),
+    # B(○) 长短按两用：短按点游戏窗口右上角第一个手机形按钮（该按钮在普通
+    # 场景=手机、星海=回家、拜访星球=离开，由游戏自己按场景切换语义），长按
+    # 直接发 Esc（手机 / 取消）。close_ui 保留为可绑定的独立动作，但不再默认
+    # 占用 B，避免短按同时发出「点按钮 + Esc」两个互相打架的动作。
+    ActionSpec("close_ui", "关闭当前界面 / 取消", "core", "ESC", "Esc", "tap", ""),
+    ActionSpec("context_exit", "场景按钮（短按 B）", "core", "CONTEXT_BUTTON", "右上角按钮", "tap", "east"),
     # 慢走按住 RB(R1)：RB 一键三态 —— 短按松开=星海唤舟(F3)、按住超过
     # LONG_PRESS_SECONDS=慢走(LCTRL)、RB+十字键=滚轮。复用与「十字键↑ 短按地图 /
     # 长按表情」相同的短按/长按两用机制：慢走为 long、F3 为 tap，组合键触发时
@@ -96,8 +97,11 @@ ACTION_CATALOG: tuple[ActionSpec, ...] = (
     ActionSpec("stow_tool", "快速收起工具", "core", "R", "R", "tap", "back"),
     # ---- 菜单快捷键 ----
     ActionSpec("tool_wheel", "工具环", "menu", "TAB", "Tab", "hold", "l2"),
-    ActionSpec("bag", "背包", "menu", "E", "E", "tap", "west"),
-    ActionSpec("phone", "手机", "menu", "ESC", "Esc", "tap", "east"),
+    # 背包/种植底部快捷栏由游戏 E 键切换；X/□ 直按即可发 E。精准种植时
+    # LB+X 被挖土占用，追加 RB+X 作为不冲突的等价键，方便按住 LB 连续种植时
+    # 仍能切出底部背包（滚轮只管推拉远近，不会滚动这个快捷栏）。
+    ActionSpec("bag", "背包", "menu", "E", "E", "tap", "west|r1+west"),
+    ActionSpec("phone", "手机（长按 B）", "menu", "ESC", "Esc", "long", "east"),
     # 十字键↑ 一键两用：短按=地图(M)、长按=表情动作(Q)。两者共用同一物理键，
     # 由 ChordResolver 按 LONG_PRESS_SECONDS 区分；短按 map 改在松开帧触发，
     # 长按 emote 达到阈值后作为 hold 持续发 Q，且不再补发地图。
@@ -110,10 +114,10 @@ ACTION_CATALOG: tuple[ActionSpec, ...] = (
     ActionSpec("memo", "备忘录", "menu", "J", "J", "tap", "l1+dpad_right"),
     ActionSpec("chat", "聊天打字", "menu", "ENTER", "Enter", "tap", "l1+north"),
     # 一个功能允许多个等价组合键，用 '|' 分隔（见 normalize_chord / parse_chords）。
-    # 滚轮 = RB + 十字键：上/左向上滚，下/右向下滚（用户指定的四方向映射）。
+    # 滚轮 = RB + 十字键：↑ 向上滚，↓ 向下滚（推拉远近）。
     # RB 本身不再单键冲刺（冲刺改到 LB），因此 RB 专用于滚轮与组合修饰。
-    ActionSpec("wheel_up", "滚轮上", "core", "WHEEL_UP", "滚轮↑", "hold", "r1+dpad_up|r1+dpad_left"),
-    ActionSpec("wheel_down", "滚轮下", "core", "WHEEL_DOWN", "滚轮↓", "hold", "r1+dpad_down|r1+dpad_right"),
+    ActionSpec("wheel_up", "滚轮上", "core", "WHEEL_UP", "滚轮↑", "hold", "r1+dpad_up"),
+    ActionSpec("wheel_down", "滚轮下", "core", "WHEEL_DOWN", "滚轮↓", "hold", "r1+dpad_down"),
     # ---- 实机补充 7 项（用户指定的单键 / 叠加方案，不含 Menu/Back 组合键）----
     # 四个面板全部落在单键上：Y/△=K、Menu=F2、RB 单键=F3、十字键←=T。
     # phone 已叠加到 B(○) 并腾出 Menu；RB 单键 tap 与 RB 修饰层共存：
@@ -128,11 +132,97 @@ ACTION_CATALOG: tuple[ActionSpec, ...] = (
     ActionSpec("dig_soil", "挖土（种植模式）", "core", "1", "1", "tap", "l1+west"),
     ActionSpec("sow_seed", "撒种（种植模式）", "core", "2", "2", "tap", "l1+south"),
     ActionSpec("water_crop", "浇水（种植模式）", "core", "3", "3", "tap", "l1+east"),
+    # ---- 建造模式专属动作（group=build）----
+    # 长按十字键← 切换进/出建造模式（复用与十字键↑相同的 long/tap 两用机制：
+    # 普通模式短按←=精准种植 T，长按←=进入建造；建造模式短按←=回收物品 R，
+    # 长按←=退出建造）。build_toggle 的 output 为空串，仅切换上下文，不向游戏发键。
+    ActionSpec("build_toggle", "切换建造模式（长按←）", "build", "", "", "long", "dpad_left"),
+    # 物品工具栏：E 旋转物体 / 旋转印花、F 找角度回到物体、R 回收物品。
+    # 旋转印花改为「长按↑」——与工具 1（短按↑）共用同键，short/long 两用由
+    # ChordResolver 的 long_keys 机制区分；回收物品改到 X/□。
+    ActionSpec("build_rotate", "旋转物体 / 旋转印花（长按↑）", "build", "E", "E", "long", ""),
+    ActionSpec("build_focus", "找角度回到物体", "build", "F", "F", "tap", ""),
+    ActionSpec("build_reclaim", "回收物品 / 捡取掉落物", "build", "R", "R", "tap", ""),
+    # 三组工具（道路/印花、河流、山体）统一用十字键点按 ↑=1 / ↓=2 / →=3，
+    # 靠点按 RB 循环切换的 build_tool_group 决定当前激活哪一组（见 effective_bindings）。
+    # output 都是游戏内的 1/2/3——游戏按当前所选工具解释。
+    ActionSpec("build_tool_1", "工具 1（铺路 / 布置 / 加高）", "build", "1", "1", "tap", ""),
+    ActionSpec("build_tool_2", "工具 2（清除 / 删除 / 降低）", "build", "2", "2", "tap", ""),
+    ActionSpec("build_tool_3", "工具 3（修整边缘）", "build", "3", "3", "tap", ""),
+    ActionSpec("build_tool_4", "工具 4（移动物品）", "build", "4", "4", "tap", ""),
+    ActionSpec("build_river_1", "河流·布置（池塘 / 河流）", "build", "1", "1", "tap", ""),
+    ActionSpec("build_river_2", "河流·删除（移除水体）", "build", "2", "2", "tap", ""),
+    ActionSpec("build_river_3", "河流·修整边缘", "build", "3", "3", "tap", ""),
+    ActionSpec("build_hill_1", "山体·布置（加高地形）", "build", "1", "1", "tap", ""),
+    ActionSpec("build_hill_2", "山体·删除（降低地形）", "build", "2", "2", "tap", ""),
+    ActionSpec("build_hill_3", "山体·修整边缘", "build", "3", "3", "tap", ""),
+    # 点按 RB 循环工具组（道路/印花 → 河流 → 山体），松开帧触发，仅切换手柄侧上下文状态，
+    # output 为空不发键；作为 r1 修饰键的短按，与 RB+LT/RB+RT 组合键由 _modifier_used 隔离。
+    ActionSpec("build_tool_cycle", "切换工具组（点按 RB）", "build", "", "", "tap", ""),
+    # 撤销 / 重做：游戏内为 Ctrl+Z / Ctrl+Shift+Z，output 用 '+' 分隔，
+    # sink.resolve_output_vks() 会同时按住并释放整组键。
+    ActionSpec("build_undo", "撤销（RB+LT）", "build", "LCTRL+Z", "Ctrl+Z", "tap", ""),
+    ActionSpec("build_redo", "重做（RB+RT）", "build", "LCTRL+SHIFT+Z", "Ctrl+Shift+Z", "tap", ""),
 )
 
 ACTIONS_BY_ID: dict[str, ActionSpec] = {spec.id: spec for spec in ACTION_CATALOG}
 
 DEFAULT_BINDINGS: dict[str, str] = {spec.id: spec.default_chord for spec in ACTION_CATALOG}
+
+# 建造模式的键位覆盖层：只记录与普通方案「不同」的动作。
+# 运行时 effective = 普通 bindings 叠加本表，因此普通改键（如 RT 使用工具）自动继承，
+# 建造专属键只在建造模式生效。空串表示在建造模式屏蔽该动作——因为十字键的
+# 上/下/右/左与面键在建造模式下被工具/旋转/回收占用，需让普通动作让位。
+DEFAULT_BUILD_OVERRIDES: dict[str, str] = {
+    "build_toggle": "dpad_left",     # 长按← 退出建造（普通方案里已绑定，这里确保不被改键弄丢）
+    "build_rotate": "dpad_up",       # 长按↑ → E 旋转物体 / 旋转印花（短按↑仍是工具 1）
+    "build_focus": "north",          # Y/△ → F 找角度回到物体
+    "build_reclaim": "west",         # X/□ → R 回收物品 / 捡取掉落物
+    # 三组工具统一十字键点按 ↑=1 / ↓=2 / →=3，靠 build_tool_group 只激活当前组。
+    "build_tool_1": "dpad_up",       # ↑ → 1 铺路 / 布置 / 加高
+    "build_tool_2": "dpad_down",     # ↓ → 2 清除 / 删除 / 降低
+    "build_tool_3": "dpad_right",    # → → 3 修整边缘
+    "build_tool_4": "l1+dpad_up",    # LB+↑ → 4 移动物品（仅道路/印花组）
+    "build_river_1": "dpad_up",      # ↑ → 河流布置 1
+    "build_river_2": "dpad_down",    # ↓ → 河流删除 2
+    "build_river_3": "dpad_right",   # → → 河流修整 3
+    "build_hill_1": "dpad_up",       # ↑ → 山体加高 1
+    "build_hill_2": "dpad_down",     # ↓ → 山体降低 2
+    "build_hill_3": "dpad_right",    # → → 山体修整 3
+    # RB 上的三个语义：点按=切工具组、RB+LT=撤销、RB+RT=重做。
+    "build_tool_cycle": "r1",        # 点按 RB 循环工具组
+    "build_undo": "r1+l2",           # RB+LT → Ctrl+Z
+    "build_redo": "r1+r2",           # RB+RT → Ctrl+Shift+Z
+    # 滚轮在建造模式恢复：RB+↑ 上滚（推拉拉近）、RB+↓ 下滚（推拉拉远）。
+    "wheel_up": "r1+dpad_up",
+    "wheel_down": "r1+dpad_down",
+    # 让位：这些键在建造模式改作工具/回收/撤销，屏蔽其普通功能，避免同帧误触发。
+    "bag": "",                       # 原 west → 回收物品
+    "planet_build": "",              # 原 north → 找角度
+    "precision_plant": "",           # 原 dpad_left 短按 → 让位（回收已移到 X）
+    "map": "",                       # 原 dpad_up 短按 → 工具 1
+    "emote": "",                     # 原 dpad_up 长按 → 旋转印花
+    "meal": "",                      # 原 dpad_down → 工具 2
+    "camera": "",                    # 原 dpad_right → 工具 3
+    "starbay": "",                   # 原 l1+dpad_up → 工具 4
+    "dig_soil": "",                  # 原 LB+X → 让位（河流工具已改十字键，此让位保留避免误触）
+    "sow_seed": "",
+    "water_crop": "",
+    # RB 单键点按与切工具组共用同键：F3 让位，避免同帧触发两个 tap。
+    "star_sea": "",
+    # 建造中屏蔽短按 B 的场景按钮，防止误触「回家 / 离开」；长按 B 仍可开手机。
+    "context_exit": "",
+    # 慢走与 RB 共用同键让位，避免长按 RB 触发慢走。
+    "slow_walk": "",
+}
+
+# 三组工具的动作 id，索引与 build_tool_group（0/1/2）对应：
+# 0=道路/印花、1=河流、2=山体。effective_bindings 据此只激活当前组。
+BUILD_TOOL_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("build_tool_1", "build_tool_2", "build_tool_3", "build_tool_4"),
+    ("build_river_1", "build_river_2", "build_river_3"),
+    ("build_hill_1", "build_hill_2", "build_hill_3"),
+)
 
 # DualSense 触控板四向滑动默认绑定（对马岛之魂式快捷手势）
 DEFAULT_TOUCHPAD_SWIPES: dict[str, str] = {
@@ -147,6 +237,7 @@ def normalize_chord(chord: str) -> str:
     """规范化触发键字符串（支持单键 'south'、双键组合 'l1+dpad_up'，空串表示未绑定）。
 
     一个动作可绑定多个等价组合，用 '|' 分隔（如 'r1+dpad_up|r1+dpad_left'）。
+    当前滚轮只用单组合（r1+dpad_up / r1+dpad_down），'←/→' 已不再作为滚轮别名。
     每个别名独立规范化，去重后仍以 '|' 拼接。
     """
     if not chord:
@@ -164,6 +255,37 @@ def normalize_chord(chord: str) -> str:
         if normalized and normalized not in aliases:
             aliases.append(normalized)
     return "|".join(aliases)
+
+
+def migrate_legacy_bindings(raw: dict) -> dict:
+    """把 1.3.1 及更早的键位存档迁到 v2 语义。
+
+    1.3.1 的默认方案里 close_ui 与 phone 都占 B(east)。v1.3.2 起短按 B 改为
+    场景按钮 context_exit，若直接沿用旧存档，短按会同时发 Esc 与场景点击。
+    只识别「close_ui=B 且 phone=B 且没有 context_exit」这组旧默认签名并迁移；
+    用户自定义到其它键、或显式清空项一律保留。
+    """
+    if not isinstance(raw, dict):
+        return raw
+    try:
+        schema = int(raw.get("schema", 1) or 1)
+    except (TypeError, ValueError):
+        schema = 1
+    if schema >= BINDINGS_SCHEMA_VERSION:
+        return raw
+    bindings = raw.get("bindings")
+    if not isinstance(bindings, dict):
+        return {**raw, "schema": BINDINGS_SCHEMA_VERSION}
+    east = normalize_chord("east")
+    if (
+        bindings.get("close_ui") == east
+        and bindings.get("phone") == east
+        and "context_exit" not in bindings
+    ):
+        bindings = dict(bindings)
+        bindings["close_ui"] = ""
+        bindings["context_exit"] = east
+    return {**raw, "bindings": bindings, "schema": BINDINGS_SCHEMA_VERSION}
 
 
 def chord_aliases(chord: str) -> frozenset[str]:
@@ -239,6 +361,7 @@ class BindingStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or DEFAULT_STORE_PATH
         self.bindings: dict[str, str] = dict(DEFAULT_BINDINGS)
+        self.build_overrides: dict[str, str] = dict(DEFAULT_BUILD_OVERRIDES)
         self.touchpad_swipes: dict[str, str] = dict(DEFAULT_TOUCHPAD_SWIPES)
         self.load()
 
@@ -251,6 +374,7 @@ class BindingStore:
             return
         if not isinstance(raw, dict):
             return
+        raw = migrate_legacy_bindings(raw)
         raw_bindings = raw.get("bindings")
         if isinstance(raw_bindings, dict):
             for action_id, chord in raw_bindings.items():
@@ -262,13 +386,32 @@ class BindingStore:
                 target = raw_swipes.get(direction)
                 if isinstance(target, str) and (target == "" or target in ACTIONS_BY_ID):
                     self.touchpad_swipes[direction] = target
+        # 建造模式覆盖层：接受默认表里登记过的键。表中既含 build 组专属动作，
+        # 也含「让位」用的普通动作（如 bag/map），后者必须一并读回，否则重载后
+        # 建造模式的让位屏蔽会丢失，导致同键误触发普通功能。
+        raw_build = raw.get("build_overrides")
+        if isinstance(raw_build, dict):
+            for action_id, chord in raw_build.items():
+                if (
+                    isinstance(action_id, str)
+                    and action_id in DEFAULT_BUILD_OVERRIDES
+                    and isinstance(chord, str)
+                ):
+                    self.build_overrides[action_id] = normalize_chord(chord)
         sanitize_incompatible_bindings(self.bindings)
 
-    def _write_atomic(self, bindings: dict[str, str], touchpad_swipes: dict[str, str]) -> None:
+    def _write_atomic(
+        self,
+        bindings: dict[str, str],
+        touchpad_swipes: dict[str, str],
+        build_overrides: dict[str, str],
+    ) -> None:
         if not self.path:
             return
         payload = {
+            "schema": BINDINGS_SCHEMA_VERSION,
             "bindings": bindings,
+            "build_overrides": build_overrides,
             "touchpad_swipes": touchpad_swipes,
         }
         encoded = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -297,17 +440,37 @@ class BindingStore:
             raise BindingSaveError(str(exc)) from exc
 
     def save(self) -> None:
-        self._write_atomic(self.bindings, self.touchpad_swipes)
+        self._write_atomic(self.bindings, self.touchpad_swipes, self.build_overrides)
+
+    def effective_bindings(self, build_mode: bool, tool_group: int = 0) -> dict[str, str]:
+        """建造模式返回「普通绑定 + 建造覆盖层」，否则返回普通绑定。
+
+        覆盖层只含差异项：未列出的动作从普通方案继承，故普通改键自动带进建造模式。
+        三组工具共用 ↑/↓/→，这里按 tool_group 只激活当前组、其余组置空，
+        避免同帧解析出三组动作（output 都是 1/2/3，会导致游戏收到多次按键）。
+        """
+        if not build_mode:
+            return dict(self.bindings)
+        merged = dict(self.bindings)
+        merged.update(self.build_overrides)
+        for group_index, action_ids in enumerate(BUILD_TOOL_GROUPS):
+            if group_index == tool_group:
+                continue
+            for action_id in action_ids:
+                merged[action_id] = ""
+        return merged
 
     def update(
         self,
         bindings_patch: dict[str, str] | None = None,
         touchpad_swipes_patch: dict[str, str] | None = None,
+        build_overrides_patch: dict[str, str] | None = None,
         *,
         persist: bool = True,
     ) -> dict:
         next_bindings = dict(self.bindings)
         next_swipes = dict(self.touchpad_swipes)
+        next_build = dict(self.build_overrides)
 
         if bindings_patch:
             for action_id, chord in bindings_patch.items():
@@ -326,6 +489,16 @@ class BindingStore:
         if err is not None:
             raise BindingValidationError(err)
 
+        if build_overrides_patch:
+            for action_id, chord in build_overrides_patch.items():
+                # 与 load() 保持一致：只接受覆盖表里登记过的键（建造动作 + 让位屏蔽）。
+                # 这里改的是「建造模式下的值」，不会动普通方案 bindings。
+                if action_id not in DEFAULT_BUILD_OVERRIDES:
+                    continue
+                if not isinstance(chord, str):
+                    raise BindingValidationError(f"建造键位「{action_id}」必须为字符串")
+                next_build[action_id] = normalize_chord(chord)
+
         if touchpad_swipes_patch:
             for direction, action_id in touchpad_swipes_patch.items():
                 if direction in ("up", "down", "left", "right"):
@@ -333,24 +506,28 @@ class BindingStore:
                         next_swipes[direction] = action_id
 
         if persist:
-            self._write_atomic(next_bindings, next_swipes)
+            self._write_atomic(next_bindings, next_swipes, next_build)
 
         self.bindings = next_bindings
         self.touchpad_swipes = next_swipes
+        self.build_overrides = next_build
         return self.as_dict()
 
     def reset(self, *, persist: bool = True) -> dict:
         next_bindings = dict(DEFAULT_BINDINGS)
         next_swipes = dict(DEFAULT_TOUCHPAD_SWIPES)
+        next_build = dict(DEFAULT_BUILD_OVERRIDES)
         if persist:
-            self._write_atomic(next_bindings, next_swipes)
+            self._write_atomic(next_bindings, next_swipes, next_build)
         self.bindings = next_bindings
         self.touchpad_swipes = next_swipes
+        self.build_overrides = next_build
         return self.as_dict()
 
     def as_dict(self) -> dict:
         return {
             "bindings": dict(self.bindings),
+            "build_overrides": dict(self.build_overrides),
             "touchpad_swipes": dict(self.touchpad_swipes),
         }
 
@@ -455,6 +632,10 @@ class ChordResolver:
             spec = ACTIONS_BY_ID[action_id]
             ck = (action_id, mod, key)
             both_down = (mod in pressed) and (key in pressed)
+            # 精准种植：LB+X 挖土；若同时按住 RB，X 归 RB+X 背包(E)，
+            # 不再触发挖土。其它组合不受影响。
+            if both_down and action_id == "dig_soil" and Button.R1 in pressed:
+                continue
             if both_down:
                 chord_down_now.add(ck)
                 self._modifier_used.add(mod)

@@ -30,7 +30,13 @@ MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_ABSOLUTE = 0x8000
 WHEEL_DELTA = 120
+
+# 游戏窗口右上角第一个手机形按钮的相对位置（从 1920x1200 实机截图量取）。
+# 这个按钮的语义由游戏按场景切换：普通场景=手机、星海=回家、拜访星球=离开。
+CONTEXT_BUTTON_X = 0.622
+CONTEXT_BUTTON_Y = 0.035
 
 # 虚拟桌面（可含多显示器）物理像素范围。
 SM_XVIRTUALSCREEN = 76
@@ -66,7 +72,8 @@ VK = {
     "ENTER": 0x0D, "G": 0x47,
     # 7 项补充键位：F2/F3 功能键、K/T 字母键、1/2/3 数字键（种植模式）。
     "F2": 0x71, "F3": 0x72, "K": 0x4B, "T": 0x54,
-    "1": 0x31, "2": 0x32, "3": 0x33,
+    # 1/2/3 用于种植模式与建造工具；4 为建造模式「移动物品」（道路/印花工具）。
+    "1": 0x31, "2": 0x32, "3": 0x33, "4": 0x34,
     # 方向键虚拟键码：网格导航已改为鼠标跳格，此处保留供底层兼容与用户自定义改键。
     "UP": 0x26, "DOWN": 0x28, "LEFT": 0x25, "RIGHT": 0x27,
 }
@@ -89,11 +96,31 @@ TAP_HOLD_SECONDS = 0.048
 # 连点次数丢失。留约 1.5 帧间隔让每次点击都跨越一个渲染帧。
 CLICK_QUEUE_LIMIT = 8
 CLICK_GAP_SECONDS = 0.025
+# 键盘 tap 队列上限与最小释放间隔：撤销/重做快速连按时，每次必须是独立的
+# down→up；旧实现用 max() 顺延脉冲截止时间，会把两次点按合并成一次长按。
+KEY_PULSE_QUEUE_LIMIT = 8
+KEY_PULSE_GAP_SECONDS = CLICK_GAP_SECONDS
 # 滚轮按住时的重复间隔：聊天列表 / 种地工具栏连续滚动，又不至于 120Hz 每帧一格。
 WHEEL_REPEAT_SECONDS = 0.09
 # 方向键虚拟键码集合：_key 发送时带 KEYEVENTF_EXTENDEDKEY 的通用防护，
 # 避免系统把方向键当成小键盘 8/4/6/2（网格导航已不再走键盘方向键）。
 ARROW_VKS = frozenset({VK["UP"], VK["DOWN"], VK["LEFT"], VK["RIGHT"]})
+
+
+def resolve_output_vks(output: str) -> tuple[int, ...]:
+    """把动作 output 解析为要同时按下的虚拟键码序列。
+
+    - 普通单键（"Z" / "LCTRL"）返回 1 个 VK；
+    - 组合键（"LCTRL+Z" / "LCTRL+SHIFT+Z"）返回全部 VK，修饰键在前，
+      供 tap 脉冲与 held 同步一并按住/释放，游戏侧识别为 Ctrl+Z 等快捷键；
+    - 特殊输出（mouse_left / WHEEL_UP / CONTEXT_BUTTON 等）返回空元组，由调用方另作处理。
+    """
+    if not output or "+" not in output:
+        return (VK[output],) if output in VK else ()
+    parts = [p for p in output.split("+") if p]
+    if not parts or any(p not in VK for p in parts):
+        return ()
+    return tuple(VK[p] for p in parts)
 
 # P2：SendInput 的 MOUSEINPUT.dx/dy 只能是整数像素，低速微调右摇杆时每帧位移
 # 可能不足 1px。旧逻辑用 int() 向零截断 + 余数累积，「攒满 1px 才发一次」会
@@ -521,6 +548,10 @@ class InputSink:
         self._right = False
         self._middle = False
         self._key_pulse_until: dict[int, float] = {}
+        # 待发键盘脉冲：每组 (vk 元组, 到期时刻)。当前脉冲到期并真正松手后才
+        # 发下一组，保证快速连按的撤销 / 重做每次都是独立快捷键。
+        self._key_pulse_queue: list[tuple[tuple[int, ...], float]] = []
+        self._key_pulse_released_at = 0.0
         self._left_pulse_until = 0.0
         self._right_pulse_until = 0.0
         # 切换式点击（冲刺开/关）的待发队列：每次 tap 累加一个完整 click，
@@ -530,11 +561,14 @@ class InputSink:
         # 上一次 click 松开时刻：连点之间强制最小释放间隔，见 _sync_mouse_clicks。
         self._left_click_released_at = 0.0
         self._right_click_released_at = 0.0
+        self._context_click_target = None
         self._carry_x = 0.0
         self._carry_y = 0.0
         self._dither_phase = 0.0  # P2 量化抖动的确定性低差异相位
         self._last_delta_x = 0.0  # 上一帧连续输入方向，用于识别真正的换向
         self._last_delta_y = 0.0
+        # 场景按钮点击的待核验目标：真正按下左键前再核对前台窗口与光标位置。
+        self._context_click_target: tuple[tuple[int, int, int, int], int, int] | None = None
         self._wheel_next_at = 0.0  # 滚轮 hold 重复节流的下一次可发送时刻
         # 滚轮发送计数：界面可实时看到事件是否真的送达系统，区分「没触发」与「游戏不响应」。
         self.wheel_up_sent = 0
@@ -643,6 +677,22 @@ class InputSink:
         else:
             self._left_clicks_pending = min(self._left_clicks_pending + 1, CLICK_QUEUE_LIMIT)
 
+    def _context_click_still_valid(self) -> bool:
+        """发送前复核场景按钮目标；无论结果如何都消费一次性目标记录。"""
+        target = self._context_click_target
+        self._context_click_target = None
+        if target is None:
+            return True
+        bounds, x, y = target
+        if foreground_game_client() != bounds:
+            return False
+        try:
+            cx, cy = cursor_pos()
+        except (OSError, ValueError, TypeError):
+            return False
+        # 运行期允许 2px 的取整 / DPI 误差；明显位移则宁可取消也不点错。
+        return abs(cx - x) <= 2 and abs(cy - y) <= 2
+
     def _sync_mouse_clicks(self, which: str, ts: float, held_down: bool) -> None:
         """消费切换式 click 队列：保证每次点击都有独立的 down 与 up。
 
@@ -659,6 +709,7 @@ class InputSink:
 
         if held_down:
             # hold 动作（如「使用工具」按住左键）优先：持续按住，丢弃积压 click。
+            self._context_click_target = None
             setattr(self, qattr, 0)
             setattr(self, until_attr, 0.0)
             if not is_down and self._mouse_button(which, True):
@@ -677,6 +728,12 @@ class InputSink:
             # 60fps 游戏按渲染帧采样，上一对的 up 与这一对的 down 若挤在同一帧内
             # 会被合并成「没有松开」，连点次数就丢了。
             if ts - getattr(self, released_attr) >= CLICK_GAP_SECONDS:
+                if which == "left" and self._context_click_target is not None \
+                        and not self._context_click_still_valid():
+                    # 排队期间窗口切换 / 移动或光标被挪走：取消这次场景点击，
+                    # 绝不在错误位置盲点。
+                    setattr(self, qattr, pending - 1)
+                    return
                 if self._mouse_button(which, True):
                     setattr(self, attr, True)
                     setattr(self, until_attr, ts + TAP_HOLD_SECONDS)
@@ -693,6 +750,37 @@ class InputSink:
         item = INPUT(type=INPUT_MOUSE)
         item.mi = MOUSEINPUT(dx=dx, dy=dy, mouseData=0, dwFlags=MOUSEEVENTF_MOVE, time=0, dwExtraInfo=0)
         return self._send(item)
+
+    def _move_absolute(self, x: int, y: int) -> bool:
+        """把光标移动到虚拟桌面上的物理坐标（SendInput 归一化到 0..65535）。"""
+        vx, vy, vw, vh = virtual_desktop()
+        nx = round((x - vx) * 65535 / max(1, vw - 1))
+        ny = round((y - vy) * 65535 / max(1, vh - 1))
+        nx = max(0, min(65535, nx))
+        ny = max(0, min(65535, ny))
+        item = INPUT(type=INPUT_MOUSE)
+        item.mi = MOUSEINPUT(
+            dx=nx, dy=ny, mouseData=0,
+            dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+            time=0, dwExtraInfo=0,
+        )
+        return self._send(item)
+
+    def _click_context_button(self) -> None:
+        """点游戏右上角手机形按钮：星海=回家、拜访星球=离开、普通场景=手机。
+
+        按钮本身会按游戏场景改变语义，所以不需要截图识别文字；只要按窗口
+        比例定位并点击即可。游戏窗口不存在时静默跳过，绝不盲点桌面。
+        """
+        bounds = foreground_game_client()
+        if bounds is None:
+            return
+        left, top, right, bottom = bounds
+        x = left + round((right - left) * CONTEXT_BUTTON_X)
+        y = top + round((bottom - top) * CONTEXT_BUTTON_Y)
+        if self._move_absolute(x, y):
+            self._context_click_target = (bounds, x, y)
+            self._queue_mouse_click("left")
 
     def _wheel(self, direction: int) -> bool:
         """发送一格鼠标滚轮（direction>0 向上，<0 向下）。
@@ -738,6 +826,39 @@ class InputSink:
             "last_wheel_at": self.last_wheel_at,
         }
 
+    def has_pending_release(self) -> bool:
+        """是否仍有未确认送达的松键 / 松鼠标事件。"""
+        return bool(self._keys or self._left or self._right or self._middle)
+
+    def release_all_bounded(self, attempts: int = 3) -> bool:
+        """退出时的有界松键尝试；返回是否全部释放成功。"""
+        for _ in range(max(1, attempts)):
+            self.release_all()
+            if not self.has_pending_release():
+                return True
+        return False
+
+    def _queue_key_pulse(self, vks: tuple[int, ...], until: float) -> None:
+        if not vks:
+            return
+        if len(self._key_pulse_queue) >= KEY_PULSE_QUEUE_LIMIT:
+            self._key_pulse_queue.pop(0)
+        self._key_pulse_queue.append((vks, until))
+
+    def _advance_key_pulses(self, ts: float) -> None:
+        """把到期的当前脉冲释放，再按最小间隔启动下一组独立脉冲。"""
+        if self._key_pulse_until and ts >= max(self._key_pulse_until.values()):
+            self._key_pulse_until.clear()
+            self._key_pulse_released_at = ts
+        if self._key_pulse_until or not self._key_pulse_queue:
+            return
+        if ts - self._key_pulse_released_at < KEY_PULSE_GAP_SECONDS:
+            return
+        vks, _queued_until = self._key_pulse_queue.pop(0)
+        # 延迟发出时重新开始完整按下时长，不能沿用排队时算好的截止时间，
+        # 否则队列稍一积压新脉冲会在启动的同一帧立刻过期。
+        self._key_pulse_until = {vk: ts + TAP_HOLD_SECONDS for vk in vks}
+
     def _sync_keys(self, wanted: set[int]) -> None:
         """把内部按键状态同步到系统，只有发送成功的事件才提交状态（H3）。
 
@@ -773,7 +894,9 @@ class InputSink:
     ) -> bool:
         """把解析后的游戏动作与触控板鼠标事件同步到前景窗口。"""
         if not allow_any_window and not is_game_foreground():
-            if self.active:
+            # release_all() 会把 active 置 False；后续帧必须继续按「仍待释放」
+            # 的状态重试，否则首次 keyup/mouseup 失败就永远不再尝试，造成卡键。
+            if self.has_pending_release():
                 self.release_all()
             return False
         self.active = True
@@ -783,6 +906,9 @@ class InputSink:
         for act_id in tapped_actions:
             spec = ACTIONS_BY_ID.get(act_id)
             if spec is None:
+                continue
+            if spec.output == "CONTEXT_BUTTON":
+                self._click_context_button()
                 continue
             if spec.output in ("WHEEL_UP", "WHEEL_DOWN"):
                 # 点按也按节流发送一格，避免同一组合键的多个别名在同帧重复滚动。
@@ -798,8 +924,13 @@ class InputSink:
                 # 点击合并成一次长按——否则「取消冲刺」那次点击会丢失，游戏
                 # 卡在持续冲刺、方向被锁定。
                 self._queue_mouse_click("right")
-            elif spec.output in VK:
-                self._key_pulse_until[VK[spec.output]] = ts + TAP_HOLD_SECONDS
+            else:
+                # 单键或组合键（Ctrl+Z / Ctrl+Shift+Z）：组合里所有 VK 同时
+                # 进入脉冲窗口，_sync_keys 一并按住再一并释放。进队列而不是
+                # 直接顺延旧脉冲，保证两次快速连按是两次完整快捷键。
+                vks = resolve_output_vks(spec.output)
+                if vks:
+                    self._queue_key_pulse(vks, ts + TAP_HOLD_SECONDS)
 
         if touch_left_tap:
             self._queue_mouse_click("left")
@@ -833,13 +964,16 @@ class InputSink:
                 held_left = True
             elif spec.output == "mouse_right":
                 held_right = True
-            elif spec.output in VK:
-                wanted.add(VK[spec.output])
+            else:
+                wanted.update(resolve_output_vks(spec.output))
 
         # 仅触控板鼠标模式（DualSense）自动按住 Alt 显现游戏内光标；
         # 手动显鼠标由 R3(show_mouse) 的 LALT 动作走下方键盘汇总，互不干扰。
         if hold_alt_override:
             wanted.add(VK["LALT"])
+
+        # 先推进点按脉冲队列：到期的一组松手后，下一组才独立按下。
+        self._advance_key_pulses(ts)
 
         # 合并尚未到期的点按脉冲键，顺手清理已过期项
         for vk, until in list(self._key_pulse_until.items()):
@@ -925,6 +1059,8 @@ class InputSink:
             if self._key(vk, False):
                 self._keys.discard(vk)
         self._key_pulse_until.clear()
+        self._key_pulse_queue.clear()
+        self._key_pulse_released_at = 0.0
         self._left_pulse_until = 0.0
         self._right_pulse_until = 0.0
         self._left_clicks_pending = 0

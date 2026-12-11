@@ -1,6 +1,11 @@
+param(
+    [string]$OutputDirectory
+)
+
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-Set-Location $Root
+if (!$OutputDirectory) { $OutputDirectory = Join-Path $Root "dist" }
+$OutputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 
 # 1. Locate Android SDK
 $SdkCandidates = @(
@@ -53,11 +58,17 @@ Write-Host "[PetitPad APK] Build-Tools: $BuildTools"
 Write-Host "[PetitPad APK] Platform: $AndroidJar"
 Write-Host "[PetitPad APK] JDK: $JdkBin"
 
-# 3. Sync icons & WebView UI asset
+# 3. Stage resources and the WebView UI outside the source tree.
 $AndroidDir = Join-Path $Root "android"
-$AssetsDir = Join-Path $AndroidDir "assets"
+$BuildDir = Join-Path $Root ("build\android\" + [guid]::NewGuid().ToString("N"))
+$AssetsDir = Join-Path $BuildDir "assets"
+$ResourcesDir = Join-Path $BuildDir "res"
 New-Item -ItemType Directory -Force -Path $AssetsDir | Out-Null
-Copy-Item -Force (Join-Path $Root "ui\index.html") (Join-Path $AssetsDir "index.html")
+Copy-Item -LiteralPath (Join-Path $AndroidDir "res") -Destination $ResourcesDir -Recurse
+$UiFiles = @("index.html", "workbench.css", "workbench-api.js", "workbench.js")
+foreach ($UiFile in $UiFiles) {
+    Copy-Item -LiteralPath (Join-Path $Root "ui\$UiFile") -Destination $AssetsDir
+}
 
 $IconMap = @{
     "mipmap-mdpi"    = "icon-48.png"
@@ -67,25 +78,22 @@ $IconMap = @{
     "mipmap-xxxhdpi" = "icon-192.png"
 }
 foreach ($kv in $IconMap.GetEnumerator()) {
-    $destDir = Join-Path $AndroidDir ("res\" + $kv.Key)
+    $destDir = Join-Path $ResourcesDir $kv.Key
     New-Item -ItemType Directory -Force -Path $destDir | Out-Null
     Copy-Item -Force (Join-Path $Root ("assets\" + $kv.Value)) (Join-Path $destDir "ic_launcher.png")
 }
 
 # 4. Prepare build directories
-$BuildDir = Join-Path $Root "build\android"
-if (Test-Path $BuildDir) { Remove-Item -Recurse -Force $BuildDir }
 $GenDir = Join-Path $BuildDir "gen"
 $ClassesDir = Join-Path $BuildDir "classes"
 $DexDir = Join-Path $BuildDir "dex"
 New-Item -ItemType Directory -Force -Path $GenDir, $ClassesDir, $DexDir | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $Root "dist") | Out-Null
 
 # 5. Compile & link Android resources with aapt2
 $ResZip = Join-Path $BuildDir "res.zip"
 $LinkedApk = Join-Path $BuildDir "linked.apk"
 Write-Host "[PetitPad APK] Compiling resources..."
-& $Aapt2 compile --dir (Join-Path $AndroidDir "res") -o $ResZip
+& $Aapt2 compile --dir $ResourcesDir -o $ResZip
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[PetitPad APK] Linking resources & assets..."
@@ -143,7 +151,7 @@ if (-not (Test-Path $Keystore)) {
 }
 
 # 11. Sign & verify APK
-$OutApk = Join-Path $Root "dist\PetitPad-android.apk"
+$SignedApk = Join-Path $BuildDir "PetitPad-android.apk"
 Write-Host "[PetitPad APK] Signing APK..."
 & $Apksigner sign `
     --ks $Keystore `
@@ -151,16 +159,19 @@ Write-Host "[PetitPad APK] Signing APK..."
     --ks-pass pass:petitpad123 `
     --key-pass pass:petitpad123 `
     --v4-signing-enabled false `
-    --out $OutApk `
+    --out $SignedApk `
     $AlignedApk
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[PetitPad APK] Verifying alignment & signature..."
-& $Zipalign -c -p 4 $OutApk
+& $Zipalign -c -p 4 $SignedApk
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-& $Apksigner verify --verbose --print-certs $OutApk
+& $Apksigner verify --verbose --print-certs $SignedApk
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+$OutApk = Join-Path $OutputDirectory "PetitPad-android.apk"
+Copy-Item -LiteralPath $SignedApk -Destination $OutApk -Force
 $Info = Get-Item $OutApk
 Write-Host ("[PetitPad APK] Built: {0} ({1:N2} KB)" -f $Info.FullName, ($Info.Length / 1KB))

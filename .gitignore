@@ -4,5 +4,9 @@ __pycache__/
 build/
 dist/
 bindings.json
+/config.json
+/haptics.json
 android/petitpad.keystore
 android/assets/index.html
+.workbuddy/
+archive/

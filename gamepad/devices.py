@@ -52,6 +52,15 @@ class XINPUT_BATTERY_INFORMATION(ctypes.Structure):
     ]
 
 
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
 class JOYINFOEX(ctypes.Structure):
     _fields_ = [
         ("dwSize", wintypes.DWORD),
@@ -68,6 +77,46 @@ class JOYINFOEX(ctypes.Structure):
         ("dwReserved1", wintypes.DWORD),
         ("dwReserved2", wintypes.DWORD),
     ]
+
+
+class JOYCAPSW(ctypes.Structure):
+    """WinMM joyGetDevCapsW 的能力结构（只列到 WinMM 实际保证的字段）。"""
+
+    _fields_ = [
+        ("wMid", wintypes.WORD),
+        ("wPid", wintypes.WORD),
+        ("szPname", wintypes.WCHAR * 32),
+        ("wXmin", wintypes.UINT),
+        ("wXmax", wintypes.UINT),
+        ("wYmin", wintypes.UINT),
+        ("wYmax", wintypes.UINT),
+        ("wZmin", wintypes.UINT),
+        ("wZmax", wintypes.UINT),
+        ("wNumButtons", wintypes.UINT),
+        ("wPeriodMin", wintypes.UINT),
+        ("wPeriodMax", wintypes.UINT),
+        ("wRmin", wintypes.UINT),
+        ("wRmax", wintypes.UINT),
+        ("wUmin", wintypes.UINT),
+        ("wUmax", wintypes.UINT),
+        ("wVmin", wintypes.UINT),
+        ("wVmax", wintypes.UINT),
+        ("wCaps", wintypes.UINT),
+        ("wMaxAxes", wintypes.UINT),
+        ("wNumAxes", wintypes.UINT),
+        ("wMaxButtons", wintypes.UINT),
+        ("szRegKey", wintypes.WCHAR * 32),
+        ("szOEMVxD", wintypes.WCHAR * 260),
+        ("ProductGuid", GUID),
+        ("ManufacturerGuid", GUID),
+    ]
+
+
+JOYCAPS_HASZ = 0x0001
+JOYCAPS_HASR = 0x0004
+JOYCAPS_HASU = 0x0008
+JOYCAPS_HASV = 0x0010
+JOYCAPS_HASPOV = 0x0020
 
 
 class HIDP_CAPS(ctypes.Structure):
@@ -107,15 +156,6 @@ BUTTON_BITS = (
     (0x4000, Button.WEST),
     (0x8000, Button.NORTH),
 )
-
-
-class GUID(ctypes.Structure):
-    _fields_ = [
-        ("Data1", wintypes.DWORD),
-        ("Data2", wintypes.WORD),
-        ("Data3", wintypes.WORD),
-        ("Data4", ctypes.c_ubyte * 8),
-    ]
 
 
 class SP_DEVICE_INTERFACE_DATA(ctypes.Structure):
@@ -194,8 +234,12 @@ def _load_winmm():
         return None
     try:
         dll = ctypes.WinDLL("winmm")
+        dll.joyGetNumDevs.argtypes = []
+        dll.joyGetNumDevs.restype = wintypes.UINT
         dll.joyGetPosEx.argtypes = [wintypes.UINT, ctypes.POINTER(JOYINFOEX)]
         dll.joyGetPosEx.restype = wintypes.DWORD
+        dll.joyGetDevCapsW.argtypes = [wintypes.UINT, ctypes.POINTER(JOYCAPSW), wintypes.UINT]
+        dll.joyGetDevCapsW.restype = wintypes.DWORD
         return dll
     except OSError:
         return None
@@ -462,8 +506,46 @@ class WinMMBackend:
         self.dll = WINMM
         self.available = self.dll is not None
 
+    def device_count(self) -> int:
+        """WinMM 自己报告的设备数；不受 XInput 的四槽上限约束。"""
+        if not self.available or not hasattr(self.dll, "joyGetNumDevs"):
+            return MAX_CONTROLLERS
+        try:
+            return max(0, int(self.dll.joyGetNumDevs()))
+        except (OSError, ValueError, TypeError):
+            return MAX_CONTROLLERS
+
+    def caps(self, index: int) -> JOYCAPSW | None:
+        if not self.available or not hasattr(self.dll, "joyGetDevCapsW"):
+            return None
+        if index >= self.device_count():
+            return None
+        info = JOYCAPSW()
+        try:
+            if self.dll.joyGetDevCapsW(index, ctypes.byref(info), ctypes.sizeof(info)) != 0:
+                return None
+        except (OSError, ValueError, TypeError):
+            return None
+        return info
+
+    @staticmethod
+    def _axis(value: int, low: int, high: int) -> float:
+        if high <= low:
+            return 0.0
+        center = (low + high) / 2
+        half = max(1.0, (high - low) / 2)
+        return max(-1.0, min(1.0, (float(value) - center) / half))
+
+    @staticmethod
+    def _trigger(value: int, low: int, high: int) -> float:
+        if high <= low:
+            return 0.0
+        return max(0.0, min(1.0, (float(value) - low) / (high - low)))
+
     def probe(self, index: int) -> JOYINFOEX | None:
         if not self.available:
+            return None
+        if index >= self.device_count():
             return None
         info = JOYINFOEX(dwSize=ctypes.sizeof(JOYINFOEX), dwFlags=JOY_RETURNALL)
         if self.dll.joyGetPosEx(index, ctypes.byref(info)) != 0:
@@ -474,8 +556,11 @@ class WinMMBackend:
         info = self.probe(index)
         if info is None:
             return Reading(connected=False)
+        caps = self.caps(index)
         pressed = {btn for bit, btn in self._WINMM_BUTTONS if info.dwButtons & bit}
         pov = info.dwPOV
+        if caps is not None and not caps.wCaps & JOYCAPS_HASPOV:
+            pov = 0xFFFF
         if pov != 0xFFFF and pov <= 36000:
             sector = int(((pov + 2250) % 36000) // 4500)
             if sector in (7, 0, 1):
@@ -486,17 +571,25 @@ class WinMMBackend:
                 pressed.add(Button.DPAD_DOWN)
             if sector in (5, 6, 7):
                 pressed.add(Button.DPAD_LEFT)
+        wx0, wx1 = (32767, 32768) if caps is None else (caps.wXmin, caps.wXmax)
+        wy0, wy1 = (32767, 32768) if caps is None else (caps.wYmin, caps.wYmax)
+        wr0, wr1 = (32767, 32768) if caps is None else (caps.wRmin, caps.wRmax)
+        wu0, wu1 = (32767, 32768) if caps is None else (caps.wUmin, caps.wUmax)
+        wz0, wz1 = (0, 255) if caps is None else (caps.wZmin, caps.wZmax)
+        has_r = caps is None or bool(caps.wCaps & JOYCAPS_HASR)
+        has_u = caps is None or bool(caps.wCaps & JOYCAPS_HASU)
+        has_z = caps is None or bool(caps.wCaps & JOYCAPS_HASZ)
         return Reading(
             connected=True,
             name=device.name if device else "DirectInput 手柄",
             kind=device.kind if device else Kind.XBOX,
             pressed=frozenset(pressed),
-            left_x=max(-1.0, min(1.0, (info.dwXpos - 32767.5) / 32767.5)),
-            left_y=max(-1.0, min(1.0, -(info.dwYpos - 32767.5) / 32767.5)),
-            right_x=max(-1.0, min(1.0, (info.dwRpos - 32767.5) / 32767.5)),
-            right_y=max(-1.0, min(1.0, -(info.dwUpos - 32767.5) / 32767.5)),
-            left_trigger=max(0.0, min(1.0, (info.dwZpos - 32767.5) / 32767.5)),
-            right_trigger=max(0.0, min(1.0, (32767.5 - info.dwZpos) / 32767.5)),
+            left_x=self._axis(info.dwXpos, wx0, wx1),
+            left_y=-self._axis(info.dwYpos, wy0, wy1),
+            right_x=self._axis(info.dwRpos, wr0, wr1) if has_r else 0.0,
+            right_y=-self._axis(info.dwUpos, wu0, wu1) if has_u else 0.0,
+            left_trigger=self._trigger(info.dwZpos, wz0, wz1) if has_z else 0.0,
+            right_trigger=0.0,  # WinMM 没有独立的右扳机轴，绝不把 Z 反向当满量程。
         )
 
 
@@ -546,6 +639,44 @@ def _copy_hid_diag(dev: Device, reader) -> None:
         return
     for key, value in snapshot().items():
         setattr(dev, key, value)
+
+
+def _device_identity(source: object) -> tuple[str, object] | None:
+    """可验证的设备身份：USB VID/PID、HID 路径或 WinMM ProductGuid。"""
+    if source is None:
+        return None
+    if hasattr(source, "vid") and hasattr(source, "pid"):
+        vid = int(getattr(source, "vid", 0) or 0)
+        pid = int(getattr(source, "pid", 0) or 0)
+        if vid and pid:
+            return ("vidpid", (vid, pid))
+        path = str(getattr(source, "path", "") or "")
+        if path:
+            return ("hidpath", path.lower())
+    if isinstance(source, dict):
+        vid = int(source.get("vid", 0) or 0)
+        pid = int(source.get("pid", 0) or 0)
+        if vid and pid:
+            return ("vidpid", (vid, pid))
+        path = str(source.get("path", "") or "")
+        if path:
+            return ("hidpath", path.lower())
+        product = str(source.get("product", "") or "")
+        if product:
+            return ("product", product)
+    if isinstance(source, JOYCAPSW):
+        guid = (
+            int(source.ProductGuid.Data1),
+            int(source.ProductGuid.Data2),
+            int(source.ProductGuid.Data3),
+            bytes(source.ProductGuid.Data4),
+        )
+        if any(guid[:3]) or any(guid[3]):
+            return ("winmmguid", guid)
+        name = str(source.szPname or "")
+        if name:
+            return ("product", name)
+    return None
 
 
 def discover(
@@ -705,15 +836,34 @@ class GamepadManager:
                 xinput_indices = {
                     d.index for d in devices if d.transport == "xinput"
                 }
-                for slot in range(MAX_CONTROLLERS):
-                    if slot in xinput_indices:
-                        continue
+                known = {
+                    identity
+                    for dev in devices
+                    if (identity := _device_identity(dev)) is not None
+                }
+                count = getattr(self.winmm, "device_count", None)
+                total = count() if callable(count) else MAX_CONTROLLERS
+                for slot in range(max(0, int(total))):
                     if self.winmm.probe(slot) is None:
                         continue
+                    caps = self.winmm.caps(slot) if hasattr(self.winmm, "caps") else None
                     info = pads[slot] if slot < len(pads) else (pads[0] if pads else {})
+                    identity = _device_identity(info)
+                    if identity is None:
+                        identity = _device_identity(caps)
+                    # 身份可验证时按身份去重；身份不明时只用 XInput 同槽抑制，
+                    # 独立 WinMM 槽（含 5 号槽）仍然保留为可选设备。
+                    if identity is not None and identity in known:
+                        continue
+                    if identity is None and slot in xinput_indices:
+                        continue
+                    if identity is not None:
+                        known.add(identity)
                     vid = int(info.get("vid", 0) or 0)
                     pid = int(info.get("pid", 0) or 0)
-                    product = str(info.get("product", "") or "")
+                    product = str(info.get("product", "") or "") or (
+                        str(caps.szPname or "") if caps is not None else ""
+                    )
                     kind, name, vendor, domestic = classify_detail(vid, pid, product)
                     devices.append(
                         Device(
