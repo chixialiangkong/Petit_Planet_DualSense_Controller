@@ -244,8 +244,8 @@ class NativeHidParserTests(unittest.TestCase):
 
 class BindingsAndChordTests(unittest.TestCase):
     def test_all_petit_planet_actions_have_defaults(self):
-        # 常规动作 31 项（含新增场景按钮）+ 建造模式专属动作 19 项，共 50。
-        self.assertEqual(len(ACTION_CATALOG), 50)
+        # 常规动作 32 项（含遥望星空）+ 建造模式专属动作 19 项，共 51。
+        self.assertEqual(len(ACTION_CATALOG), 51)
         # 常规动作默认都有绑定；close_ui 改为独立可绑定动作，默认不占用 B；
         # 建造动作的默认键位在 build_overrides 覆盖层，默认全部留空。
         for spec in ACTION_CATALOG:
@@ -254,7 +254,7 @@ class BindingsAndChordTests(unittest.TestCase):
             if spec.group == "build":
                 continue
             self.assertTrue(DEFAULT_BINDINGS[spec.id])
-        for action_id in ("activity_center", "star_sea", "planet_build", "precision_plant"):
+        for action_id in ("activity_center", "star_sea", "precision_plant"):
             self.assertNotIn("+", DEFAULT_BINDINGS[action_id])
         # 按用户决定，确认点击绑回 A
         self.assertEqual(DEFAULT_BINDINGS["confirm_click"], "south")
@@ -2977,7 +2977,8 @@ class SupplementSevenActionsTests(unittest.TestCase):
     NEW_ACTIONS = {
         "activity_center": ("F2", "start", "menu"),
         "star_sea": ("F3", "r1", "menu"),
-        "planet_build": ("K", "north", "menu"),
+        "planet_build": ("K", "r1+north", "menu"),
+        "stargaze": ("Y", "north", "core"),
         "precision_plant": ("T", "dpad_left", "menu"),
         "dig_soil": ("1", "l1+west", "core"),
         "sow_seed": ("2", "l1+south", "core"),
@@ -3016,11 +3017,15 @@ class SupplementSevenActionsTests(unittest.TestCase):
 
     def test_panels_use_single_keys_no_menu_back_combos(self):
         # 四个补充面板全部落在单键上，且没有任何 Menu(start)/Back 组合键。
-        for action_id in ("activity_center", "star_sea", "planet_build", "precision_plant"):
+        for action_id in ("activity_center", "star_sea", "precision_plant"):
             chord = DEFAULT_BINDINGS[action_id]
             self.assertNotIn("+", chord)
             self.assertNotIn("start+", chord)
             self.assertNotIn("back+", chord)
+        # 星球建设改到 RB+Y（不再占用单键 Y），不引入 Menu/Back 组合。
+        self.assertEqual(DEFAULT_BINDINGS["planet_build"], "r1+north")
+        self.assertNotIn("start+", DEFAULT_BINDINGS["planet_build"])
+        self.assertNotIn("back+", DEFAULT_BINDINGS["planet_build"])
         # Menu 单键触发活动中心，不再触发手机
         resolver = ChordResolver()
         f = resolver.step(frozenset({Button.START}), DEFAULT_BINDINGS)
@@ -4331,7 +4336,8 @@ class HidTimeoutAndReleaseTests(unittest.TestCase):
 
     def test_capture_end_requires_release_before_game_action(self):
         daemon = self._daemon()
-        north = frozenset({Button.NORTH})
+        # 星球建设默认绑定改为 RB+Y，用组合键验证「录键结束后必须先松开再按」。
+        north = frozenset({Button.R1, Button.NORTH})
         daemon._last_pressed = north
         daemon.set_capture(True)
         self.assertTrue(daemon.hub.snapshot()["capture_active"])

@@ -125,8 +125,11 @@ ACTION_CATALOG: tuple[ActionSpec, ...] = (
     # 十字键↓ 已按用户要求让回便携餐食(Z)，T 从 ↓ 移到腾出来的 ←。
     ActionSpec("activity_center", "活动中心", "menu", "F2", "F2", "tap", "start"),
     ActionSpec("star_sea", "星海唤舟", "menu", "F3", "F3", "tap", "r1"),
-    ActionSpec("planet_build", "星球建设", "menu", "K", "K", "tap", "north"),
+    ActionSpec("planet_build", "星球建设", "menu", "K", "K", "tap", "r1+north"),
     ActionSpec("precision_plant", "精准种植 / 种植模式切换", "menu", "T", "T", "tap", "dpad_left"),
+    # 星球建设让出单键 Y（改到 RB+Y），单键 Y/△ 改给「遥望星空」（游戏内键盘 Y）。
+    # 建造层里 Y 仍是「找角度回到物体」，故在覆盖层登记空位，避免同键双发。
+    ActionSpec("stargaze", "遥望星空", "core", "Y", "Y", "tap", "north"),
     # 种植三动作走 LB(L1) + X/A/B（PS: □/×/○）；三个面键的单键语义由 ChordResolver
     # 的 _consumed_keys 抑制，按 LB+A 不会同时发出 F / Space / 鼠标左键。
     ActionSpec("dig_soil", "挖土（种植模式）", "core", "1", "1", "tap", "l1+west"),
@@ -182,6 +185,7 @@ DEFAULT_BUILD_OVERRIDES: dict[str, str] = {
     "build_rotate": "dpad_up",       # 长按↑ → E 旋转物体 / 旋转印花（短按↑仍是工具 1）
     "build_focus": "north",          # Y/△ → F 找角度回到物体
     "build_reclaim": "west",         # X/□ → R 回收物品 / 捡取掉落物
+    "stargaze": "",                  # 原 north → 建造层给「找角度」，遥望星空让位
     # 三组工具统一用十字键四向点按：↑=1 / ↓=2 / ←=3 / →=4，靠 build_tool_group
     # 只激活当前组。
     "build_tool_1": "dpad_up",       # ↑ → 1 铺路 / 布置 / 加高
