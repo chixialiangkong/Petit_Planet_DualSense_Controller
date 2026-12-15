@@ -284,31 +284,110 @@ def run_diagnostics(
     if others > 0:
         add_check("duplicates", "旧版/重复进程检测", "warn", f"检测到另外 {others} 个 PetitPad 进程正在运行，可能抢占手柄或音频")
         why.append(f"后台存在 {others} 个重复或旧版 PetitPad 进程")
-        recs.append("请先在系统托盘或任务管理器中关闭全部旧版 PetitPad，再仅运行当前新版 V2.0.2")
+        recs.append("请先在系统托盘或任务管理器中关闭全部旧版 PetitPad，再仅运行当前新版")
     else:
         add_check("duplicates", "旧版/重复进程检测", "ok", "仅运行当前单个实例")
+
+    # 13. XInput slot, VID/PID, virtual controller suspicion & XInputSetState return code
+    vid_str = str(state.get("vid") or caps.get("vid") or "未知")
+    pid_str = str(state.get("pidHex") or caps.get("pid") or "未知")
+    xslot = state.get("xinputSlot")
+    xslot_str = f"槽位 {xslot + 1} (index {xslot})" if isinstance(xslot, int) else "非 XInput"
+    xset_code = state.get("xinputSetCode")
+    if xset_code is None:
+        xset_str = "尚未写入"
+    elif xset_code == 0:
+        xset_str = "0 (ERROR_SUCCESS，注意：仅表示系统下发成功，不代表实体马达必然起振)"
+    else:
+        xset_str = f"失败 (错误码 {xset_code})"
+    target_m = state.get("targetMotors") or [0.0, 0.0]
+    written_m = state.get("writtenMotors") or [0.0, 0.0]
+    active_preset = str(state.get("activeDevicePreset") or cfg.get("devicePreset") or "auto")
+    preset_src = "手动指定" if state.get("devicePresetSource") == "manual" else "自动识别"
+    suspected_virtual = bool(state.get("suspectedVirtual", False))
+
+    if suspected_virtual:
+        add_check(
+            "xinput_slot",
+            "XInput 槽位与虚拟手柄检测",
+            "warn",
+            f"{xslot_str} · VID/PID={vid_str}/{pid_str} · 该槽位尚未产生按键活动，可能被 Steam/reWASD 虚拟手柄占用",
+        )
+        why.append("当前选中的 XInput 槽位尚未检测到真实按键活动，可能是虚拟手柄占位")
+        recs.append("请按一下实体手柄按键，或在「设备诊断」中手动切换到真实手柄所在的 XInput 槽位")
+    elif isinstance(xslot, int):
+        status_x = "error" if (xset_code not in (None, 0)) else "ok"
+        add_check(
+            "xinput_slot",
+            "XInput 槽位与写入回报",
+            status_x,
+            f"{xslot_str} · VID/PID={vid_str}/{pid_str} · 预设={active_preset}({preset_src}) · XInputSetState={xset_str}",
+        )
+        if xset_code not in (None, 0):
+            why.append(f"XInputSetState 返回失败（错误码 {xset_code}），系统未能将震动送达手柄")
+            recs.append("请确认手柄未断开、处于 PC/XInput 模式，并尝试插到电脑主板后置 USB 口")
+    else:
+        add_check("xinput_slot", "设备标识与预设", "ok", f"VID/PID={vid_str}/{pid_str} · 预设={active_preset}({preset_src})")
+
+    # 14. Motor startup threshold & physical spin reminder (especially for BETOP Kunpeng 50)
+    betop_cfg = cfg.get("betop") or {}
+    betop_active = bool(state.get("betopActive", False) or active_preset == "betop_kunpeng_50")
+    min_start = min(float(betop_cfg.get("minStartLeft", 0.18)), float(betop_cfg.get("minStartRight", 0.18))) if betop_active else float(cfg.get("xinputStart", 0.12))
+    if state.get("deviceKind") == "xinput":
+        if min_start < 0.14:
+            add_check(
+                "motor_start",
+                "马达起振阈值评估",
+                "warn",
+                f"当前最低起振强度 {round(min_start * 100)}% 偏低，传统偏心马达可能无法在弱动作下起振",
+            )
+            recs.append("建议使用「校准马达起振强度」(5%→40%) 测出真实起振点；北通鲲鹏 50 建议开启专用预设（推荐起振 18%–22%）")
+        else:
+            add_check(
+                "motor_start",
+                "马达起振阈值评估",
+                "ok",
+                f"当前起振下限 {round(min_start * 100)}% · 目标 L/R={round(target_m[0] * 100)}%/{round(target_m[1] * 100)}% · 最近写入 L/R={round(written_m[0] * 100)}%/{round(written_m[1] * 100)}%",
+            )
+        if betop_active or "北通" in dev_name or "kunpeng" in dev_name.lower() or "鲲鹏" in dev_name:
+            recs.append("北通鲲鹏 50 用户请确认手柄 2 英寸智控屏或「北通游戏厅」中未将机身震动设为 0（关闭）")
+    else:
+        add_check("motor_start", "马达起振阈值评估", "ok", "当前非 XInput 双马达通道，无需起振阈值补偿")
 
     if not recs:
         recs.append("当前配置与状态正常。切回《星布谷地》画面移动或挥动工具即可体验震动。")
 
     if not why:
         if game_running and fg and auto_on and not paused and rumble_ok:
-            summary = "震动系统运行正常，可直接体验游戏震动。"
+            summary = "软件震动链路已就绪（具体实体手感请通过左右测试/起振校准在实体手柄上确认）。"
         else:
             summary = "基础震动通道就绪，按下方提示操作即可在游戏中体验震动。"
     else:
         summary = "检测到影响游戏震动的问题：" + "；".join(why[:2]) + "。"
 
+    last_int = state.get("lastInterrupt")
+    last_int_text = (
+        f"{last_int.get('reason', '')} ({last_int.get('detail', '')})"
+        if isinstance(last_int, dict) else "无"
+    )
+    last_act_text = (
+        f"{state.get('lastAction')} ({state.get('lastActionSource')})"
+        if state.get("lastAction") else "暂无"
+    )
+
     # Build privacy-safe copyable diagnostic report (no paths, serials, audio, endpoint IDs).
     lines = [
-        f"=== PetitPad V{__version__} 震动诊断报告 ===",
+        f"=== PetitPad V{__version__} 手柄震动诊断报告 ===",
         f"时间: {time.strftime('%Y-%m-%d %H:%M:%S')}",
         f"结论: {summary}",
         f"系统: {os_label} | 进程回环支持: {'是' if loopback_ok else '否'} | 权限: {'管理员' if snap.get('is_admin') else '普通'}",
-        f"手柄: {dev_name} | 协议: {protocol} | 震动就绪: {'是' if rumble_ok else '否'}",
+        f"手柄: {dev_name} | VID/PID: {vid_str}/{pid_str} | 协议: {protocol} | 槽位: {xslot_str}",
+        f"预设: {active_preset} ({preset_src}) | 疑似虚拟手柄: {'是' if suspected_virtual else '否'} | 震动就绪: {'是' if rumble_ok else '否'}",
+        f"马达遥测: 目标 L/R={round(target_m[0] * 100)}%/{round(target_m[1] * 100)}% | 最近成功写入 L/R={round(written_m[0] * 100)}%/{round(written_m[1] * 100)}% | XInputSetState={xset_str}",
         f"配置: 自动反馈={'开' if auto_on else '关'} | 模式={cfg.get('mode')} | 实际驱动={active_driver} | 备用震动={'是' if using_fallback else '否'}",
         f"强度: 全局={round(gain * 100)}% | 握把={'开' if grips_on else '关'}(L:{round(lg * 100)}%/R:{round(rg * 100)}%) | 扳机={'开' if cfg.get('triggers') else '关'}",
         f"游戏: 运行={'是' if game_running else '否'} | 前台={'是' if fg else '否'} | PID={'已验证' if pid else '未验证(' + (pid_reason or 'none') + ')'}",
+        f"最近动作: {last_act_text} | 最近中断: {last_int_text}",
         f"状态码: {state.get('statusCode', '')} ({state.get('statusLabel', '')}) | 写入错误={hid_errors} | 重试/卡顿={state.get('stalls', 0)}",
         "",
         "[逐项检查]",
@@ -335,5 +414,21 @@ def run_diagnostics(
         "limitedFeatures": limited,
         "recommendations": recs,
         "checks": checks,
+        "telemetry": {
+            "deviceName": dev_name,
+            "protocol": protocol,
+            "vid": vid_str,
+            "pid": pid_str,
+            "xinputSlot": xslot,
+            "activeDevicePreset": active_preset,
+            "devicePresetSource": preset_src,
+            "targetMotors": target_m,
+            "writtenMotors": written_m,
+            "xinputSetCode": xset_code,
+            "writeErrors": hid_errors,
+            "suspectedVirtual": suspected_virtual,
+            "lastAction": last_act_text,
+            "lastInterrupt": last_int_text,
+        },
         "reportText": "\n".join(lines),
     }

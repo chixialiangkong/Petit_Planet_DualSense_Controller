@@ -308,7 +308,22 @@
 #feedback .fb-diag-row:first-child{border-top:none}
 #feedback .fb-diag-row b{color:var(--ink);font-weight:650}
 
+/* 北通鲲鹏 50 专用调校、起振校准与试听区 */
+#feedback .fb-preset-inline{display:inline-flex;align-items:center;gap:8px;margin:0;font-size:12.5px;font-weight:650}
+#feedback .fb-preset-inline select{min-height:34px}
+#feedback .fb-betop-card{margin-bottom:16px;border-color:var(--line-2)}
+#feedback .fb-betop-note{margin:4px 0 12px;color:var(--ink-2)}
+#feedback .fb-betop-grid{display:grid;grid-template-columns:1fr 1fr;gap:4px 24px}
+#feedback .fb-betop-col{display:flex;flex-direction:column;gap:2px;min-width:0}
+#feedback .fb-betop-sub{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
+#feedback .fb-betop-sub h3{margin:0 0 6px}
+#feedback .fb-cal-steps{margin-top:8px}
+#feedback .fb-cal-steps button{min-width:52px;padding:0 10px}
+#feedback .fb-preview-grid{margin-top:8px}
+#feedback #fb-cal-status{margin:8px 0 0;font-weight:600;color:var(--sky-deep)}
+
 @media (max-width:1040px){
+  #feedback .fb-betop-grid{grid-template-columns:1fr}
   #shell.feedback-open{display:flex;flex-direction:column;overflow:auto}
   #feedback{overflow:visible}
   #shell.feedback-open .rail{flex-shrink:0;overflow:auto}

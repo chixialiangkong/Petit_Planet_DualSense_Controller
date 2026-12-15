@@ -6,6 +6,18 @@ import sys
 import threading
 import time
 
+from .betop_kunpeng50 import (
+    BETOP_KUNPENG50_ID,
+    BETOP_QUICK_PRESETS,
+    BetopMotorShaper,
+    DEVICE_PRESETS,
+    betop_effect_for,
+    betop_preview_effect,
+    betop_tuning_defaults,
+    device_profile_key,
+    resolve_device_preset,
+    shape_fishing_bite_dual_hit,
+)
 from .feedback_audio import (
     Audio,
     CAPTURE_RING_FRAMES,
@@ -101,6 +113,12 @@ class FeedbackService:
         )
         self.fallback = ControllerActionFallback()
         self.arbiter = ActionEventArbiter()
+        self.betop_shaper = BetopMotorShaper()
+        self._betop_bite = None      # (started_at, effect_gain)
+        self._calibration = None     # (side, level, until)
+        self._active_device_preset = "generic_xinput"
+        self._device_preset_source = "auto"
+        self._active_device_key = ""
         self.frames = deque(maxlen=128)
         self.commands = deque(maxlen=16)
         self.errors = deque(maxlen=12)
@@ -183,6 +201,9 @@ class FeedbackService:
             self.inhibit = True
         self._fg_lost_at = None
         self._was_live = False
+        self._betop_bite = None
+        self._calibration = None
+        self.betop_shaper.reset()
         self.epoch += 1
         self.commands.clear()
         self.frames.clear()
@@ -245,6 +266,72 @@ class FeedbackService:
             self.inhibit = False
         elif op == "diagnose":
             return self.diagnose(data.get("daemon") if isinstance(data, dict) else None)
+        elif op == "set_device_preset":
+            preset = str(data.get("preset", "auto"))
+            if preset not in DEVICE_PRESETS:
+                raise ValueError("不支持的设备预设：" + preset)
+            dev_key = str(data.get("deviceKey") or self._active_device_key or "").strip()
+            if dev_key:
+                patch = {"devicePresets": {dev_key: None if preset == "auto" else preset}}
+                if self.store.config.get("devicePreset", "auto") != "auto":
+                    patch["devicePreset"] = "auto"
+            else:
+                patch = {"devicePreset": preset}
+            self.store.update(patch)
+            self.stop()
+            return {"ok": True, "deviceKey": dev_key, "preset": preset}
+        elif op == "betop_quick_preset":
+            name = str(data.get("preset", "balanced"))
+            if name not in BETOP_QUICK_PRESETS:
+                raise ValueError("未知的北通快捷预设：" + name)
+            betop_patch = dict(BETOP_QUICK_PRESETS[name], preset=name, noiseFloor=betop_tuning_defaults()["noiseFloor"])
+            self.store.update({"betop": betop_patch})
+            self.stop()
+            return {"ok": True, "betop": self.store.config["betop"]}
+        elif op == "calibrate":
+            if data.get("stop"):
+                self._calibration = None
+                self.stop()
+                return {"ok": True, "stopped": True}
+            cfg = self.store.config
+            reader = self.latest[1]
+            if self.inhibit:
+                raise ValueError("已紧急停止，请先恢复")
+            if not self.worker.is_alive() or reader is None or not _reader_ready(reader):
+                raise ValueError("请先连接支持震动的手柄（如北通鲲鹏 50 PC/XInput 模式）")
+            side = str(data.get("side", "left"))
+            if side not in ("left", "right"):
+                raise ValueError("校准侧必须为 left 或 right")
+            level = float(data.get("level", 0.15))
+            if not math.isfinite(level) or not (0.01 <= level <= 0.60):
+                raise ValueError("校准强度需在 1%–60% 之间")
+            duration = float(data.get("duration", 0.30))
+            if not math.isfinite(duration) or not (0.08 <= duration <= 0.80):
+                raise ValueError("校准时长需在 80–800 ms 之间")
+            if not cfg["grips"] or not cfg["outputs"][side]["enabled"]:
+                raise ValueError("请先开启握把震动及对应左右握把开关")
+            if len(self.commands) >= self.commands.maxlen:
+                raise ValueError("测试队列已满")
+            self.commands.append((time.perf_counter(), self.epoch, "calibrate", {
+                "side": side, "level": level, "duration": duration,
+            }))
+            return {"ok": True}
+        elif op == "betop_preview":
+            cfg = self.store.config
+            reader = self.latest[1]
+            if self.inhibit:
+                raise ValueError("已紧急停止，请先恢复")
+            if not self.worker.is_alive() or reader is None or not _reader_ready(reader):
+                raise ValueError("请先连接支持震动的手柄（如北通鲲鹏 50 PC/XInput 模式）")
+            if not cfg["gain"] or not (output_gain(cfg, "left") or output_gain(cfg, "right")):
+                raise ValueError("请先启用握把震动并确认强度大于 0")
+            action_key = str(data.get("action", ""))
+            # Validate action_key synchronously so invalid inputs return 400 immediately.
+            betop_preview_effect(action_key, cfg)
+            if len(self.commands) >= self.commands.maxlen:
+                raise ValueError("测试队列已满")
+            self.commands.append((time.perf_counter(), self.epoch, "betop_preview", {"action": action_key}))
+            return {"ok": True}
         elif op in ("save", "reset"):
             self.store.update(data.get("config", {}), reset=op == "reset")
             self.stop()
@@ -415,6 +502,9 @@ class FeedbackService:
         self.fallback.reset()
         self.arbiter.reset()
         self.driver.reset()
+        self.betop_shaper.reset()
+        self._betop_bite = None
+        self._calibration = None
         if clear_frames:
             self.frames.clear()
         self.retry_cap = self.retry_hd = 0
@@ -432,14 +522,32 @@ class FeedbackService:
         else:
             self.endpoint_status = "缺少原生音频模块"
 
-    def _play_arbitrated(self, cfg, effect, now, source, *, source_label="audio"):
+    def _play_arbitrated(self, cfg, effect, now, source, *, source_label="audio", gait: int = 0):
         event_id = effect["id"]
         allowed, preempt = self.arbiter.accept(now, event_id, source, active_voices=self.mixer.voices)
         if not allowed:
             return False
         if preempt:
             self.mixer.preempt(preempt)
-        played = self.mixer.play(cfg, effect, now, self.store.samples)
+        betop_on = (
+            self._active_device_preset == BETOP_KUNPENG50_ID
+            and _reader_kind(self.reader) == "xinput"
+        )
+        play_eff = effect
+        if betop_on:
+            variant = ""
+            if event_id == "Footstep":
+                variant = "FootstepSlow" if gait == 1 else ("FootstepSprint" if gait == 3 else "Footstep")
+            play_eff = betop_effect_for(effect, variant=variant)
+            if event_id == "FishingBite":
+                if not action_gain(cfg, play_eff):
+                    return False
+                # Schedule exact 150ms hit + 70ms pause + 160ms hit dual-hit envelope!
+                self._betop_bite = (now, float(play_eff.get("gain", 1.0)))
+            elif event_id == "FishingPull":
+                # Smoothly transition remaining FishingBite pulses into FishingPull.
+                self._betop_bite = None
+        played = self.mixer.play(cfg, play_eff, now, self.store.samples)
         if played:
             self._record_action(event_id, source_label)
         return played
@@ -521,7 +629,18 @@ class FeedbackService:
             stage_effect = effects.get(stage) if stage else None
             if stage_effect is not None and not action_gain(cfg, stage_effect):
                 mixer.quiet_until = max(mixer.quiet_until, now + .08)
+            prev_fish_phase = detector.fishing.phase
             event = detector.detect(bt, metrics, self.dataset.templates, detect_mode, True)
+            if (
+                prev_fish_phase == "cast"
+                and detector.fishing.phase == "wait"
+                and self._active_device_preset == BETOP_KUNPENG50_ID
+                and _reader_kind(self.reader) == "xinput"
+            ):
+                cast_base = effects.get("FishingPull")
+                if cast_base is not None and action_gain(cfg, cast_base) > 0:
+                    cast_eff = betop_effect_for(dict(cast_base, id="FishingCast"), variant="FishingCast")
+                    self._play_arbitrated(cfg, cast_eff, now, SOURCE_AUDIO_CONFIRMED, source_label="audio")
             for key, tool in (("TreeChop", detector.chop), ("MiningHit", detector.mining)):
                 if bt < tool.quiet_until:
                     tool_effect = effects.get(key)
@@ -557,6 +676,30 @@ class FeedbackService:
             if epoch != self.epoch or now - created > .25:
                 self.dropped += 1
                 continue
+            if op == "calibrate":
+                self.mixer.voices.clear()
+                self._betop_bite = None
+                self.betop_shaper.reset()
+                self._calibration = (
+                    data["side"],
+                    float(data["level"]),
+                    now + float(data.get("duration", 0.30)),
+                )
+                self._record_action(f"calibrate-{data['side']}-{round(data['level'] * 100)}%", "manual")
+                continue
+            if op == "betop_preview":
+                self._calibration = None
+                self.mixer.voices.clear()
+                action_key = data["action"]
+                effect = betop_preview_effect(action_key, cfg)
+                if action_key == "FishingBite":
+                    self._betop_bite = (now, float(effect.get("gain", 1.0)))
+                else:
+                    self._betop_bite = None
+                if self.mixer.play(cfg, effect, now, self.store.samples, manual=True):
+                    self._record_action(action_key, "manual")
+                continue
+            self._calibration = None
             effect = cfg["effects"][data["id"]] if op == "preview" else cfg["effects"]["UIConfirm"]
             if op != "preview":
                 default_strength, default_duration = (.32, .5) if op in MOTOR_TESTS else (.5, .4)
@@ -754,8 +897,14 @@ class FeedbackService:
         device_kind = _reader_kind(reader)
         device_name = _reader_name(reader)
         caps = describe_reader_capabilities(reader)
+        dev_key = device_profile_key(self._connected_device, reader)
+        active_preset, preset_source = resolve_device_preset(cfg, device=self._connected_device, reader=reader)
+        self._active_device_key = dev_key
+        self._active_device_preset = active_preset
+        self._device_preset_source = preset_source
+        betop_active = (device_kind == "xinput" and active_preset == BETOP_KUNPENG50_ID)
         curve = cfg["xinputCurve"]
-        boost = device_kind == "xinput" and (
+        boost = device_kind == "xinput" and not betop_active and (
             curve == "boost" or (curve == "auto" and bool(getattr(reader, "auto_boost", False)))
         )
         if supports_hd:
@@ -768,11 +917,17 @@ class FeedbackService:
                 "ds4": "DualShock 4 · 双马达震动",
                 "switch_pro": "Switch Pro · HD Rumble",
                 "switch2_pro": "Switch 2 Pro · USB HD Rumble 2（实验性）",
-                "xinput": "XInput 双马达震动 · " + ("弱震增强" if boost else "标准"),
+                "xinput": (
+                    f"北通鲲鹏 50 专用调校 · XInput 双马达 ({cfg['betop'].get('preset', 'balanced')})"
+                    if betop_active
+                    else "XInput 双马达震动 · " + ("弱震增强" if boost else "标准")
+                ),
             }.get(device_kind, "握把震动")
 
         # Drain incoming controller frames and feed detector + fallback driver.
         last_frame_state = None
+        fresh_frames = []
+        fallback_ran = False
         while self.frames:
             try:
                 frame = self.frames.popleft()
@@ -794,14 +949,19 @@ class FeedbackService:
             if now - ts <= self.FRAME_MAX_AGE_S:
                 self.detector.context(ts, actions, moving, building, menu)
                 last_frame_state = (ts, actions, moving, move_mag, building, menu)
+                fresh_frames.append(last_frame_state)
                 if decision is not None and decision.want_fallback:
+                    fallback_ran = True
                     assist_only = (decision.active_driver == "mixed" and self.capturing)
                     fb_effects = self.fallback.step(
                         now, actions, moving, move_mag, building, menu, cfg, action_gain,
                         assist_only=assist_only,
                     )
                     for eff in fb_effects:
-                        self._play_arbitrated(cfg, eff, now, SOURCE_FALLBACK, source_label="controller")
+                        self._play_arbitrated(
+                            cfg, eff, now, SOURCE_FALLBACK,
+                            source_label="controller", gait=self.detector.gait,
+                        )
             else:
                 self.expired_frames += 1
                 self._interrupt("frame_expired", f"动作帧过期 {round((now - ts) * 1000)} ms")
@@ -839,6 +999,20 @@ class FeedbackService:
                 capturing=self.capturing,
             )
             self._driver_decision = decision
+            # If capture failed on this tick and switched to fallback, replay this tick's
+            # fresh controller frames immediately so the user's first action is never missed.
+            if not fallback_ran and decision.want_fallback and fresh_frames:
+                assist_only = (decision.active_driver == "mixed" and self.capturing)
+                for _ts, actions, moving, move_mag, building, menu in fresh_frames:
+                    fb_effects = self.fallback.step(
+                        now, actions, moving, move_mag, building, menu, cfg, action_gain,
+                        assist_only=assist_only,
+                    )
+                    for eff in fb_effects:
+                        self._play_arbitrated(
+                            cfg, eff, now, SOURCE_FALLBACK,
+                            source_label="controller", gait=self.detector.gait,
+                        )
         else:
             if self.capturing and self.audio:
                 self.audio.stop_capture()
@@ -885,17 +1059,66 @@ class FeedbackService:
             pulling=self.detector.fishing.phase == "pull",
             moving=now <= self.detector.until.get("moving", 0),
         )
-        if device_kind in (*GRIP_DEVICES, "dualsense_bt"):
+        # Handle active motor startup calibration pulse (raw duty cycle, zero shaper interference).
+        calibrating = False
+        if self._calibration is not None:
+            cal_side, cal_level, cal_until = self._calibration
+            if now >= cal_until or self.inhibit:
+                self._calibration = None
+            else:
+                calibrating = True
+                dl = cal_level if cal_side == "left" else 0.0
+                dr = cal_level if cal_side == "right" else 0.0
+                out = Output(dl * 0.45, dr * 0.45, direct_motors=(dl, dr))
+
+        if not calibrating and device_kind in (*GRIP_DEVICES, "dualsense_bt"):
             test = next((v.effect["id"] for v in self.mixer.voices if v.manual), "")
             left = 0 if test == "test-motorRight" else out.left
             right = 0 if test == "test-motorLeft" else out.right
-            if device_kind == "xinput" and (left or right):
+            if betop_active:
+                betop_cfg = cfg["betop"]
+                # Check dedicated BETOP Kunpeng 50 dual-hit FishingBite (150ms hit + 70ms pause + 160ms hit)
+                bite_direct = None
+                if self._betop_bite is not None:
+                    b_start, b_gain = self._betop_bite
+                    b_elapsed = now - b_start
+                    if b_elapsed >= 0.380 or self.inhibit:
+                        self._betop_bite = None
+                    else:
+                        b_env = shape_fishing_bite_dual_hit(b_elapsed)
+                        if b_env <= 0.0:
+                            # Crisp 70ms silent gap between heavy hit 1 and heavy hit 2!
+                            self.betop_shaper.reset()
+                            bite_direct = (0.0, 0.0)
+                        else:
+                            max_o = float(betop_cfg.get("maxOutput", 1.0))
+                            g_scale = float(betop_cfg.get("globalGain", 0.80)) * min(1.0, float(cfg["gain"]) / 0.48) * b_gain
+                            lg = output_gain(cfg, "left") * float(betop_cfg.get("leftGain", 1.0))
+                            rg = output_gain(cfg, "right") * float(betop_cfg.get("rightGain", 1.0))
+                            bite_direct = (
+                                min(max_o, max(0.0, b_env * g_scale * lg)),
+                                min(max_o, max(0.0, b_env * g_scale * rg)),
+                            )
+                if bite_direct is not None:
+                    shaped_l, shaped_r = bite_direct
+                else:
+                    # Single-stage BETOP ERM shaping (no double compensation with xinputStart/xinputBoost).
+                    shaped_l, shaped_r = self.betop_shaper.shape(
+                        left, right, now, betop_cfg,
+                        allow_hold=not self.inhibit and (live or bool(self.mixer.voices)),
+                    )
+                if test == "test-motorRight":
+                    shaped_l = 0.0
+                elif test == "test-motorLeft":
+                    shaped_r = 0.0
+                out = Output(left, right, direct_motors=(shaped_l, shaped_r))
+            elif device_kind == "xinput" and (left or right):
                 out = Output(left, right, xinput_start=cfg["xinputStart"], xinput_boost=boost)
             elif device_kind == "dualsense_bt":
                 out = Output(left, right, l2=out.l2, r2=out.r2, audio=False)
             else:
                 out = Output(left, right)
-        elif not supports_triggers and (out.l2 != OFF or out.r2 != OFF):
+        elif not calibrating and not supports_triggers and (out.l2 != OFF or out.r2 != OFF):
             out = Output(out.left, out.right, audio=out.audio)
 
         if self.mixer.bg_limit_hits > self._seen_bg_limits:
@@ -907,7 +1130,7 @@ class FeedbackService:
 
         if self.epoch != key[-1] or self.inhibit:
             self.writer.set()
-        elif live or self.mixer.voices or self.hd:
+        elif live or self.mixer.voices or self.hd or calibrating or self._betop_bite is not None:
             self.writer.set(reader, out)
         else:
             if self.writer.desired[0] is not None and self.writer.applied[0] is reader:
@@ -923,7 +1146,7 @@ class FeedbackService:
             except OSError as exc:
                 self._failed_render(now, exc)
 
-        active = live or bool(self.mixer.voices)
+        active = live or bool(self.mixer.voices) or calibrating or self._betop_bite is not None
         self.delay = round((time.perf_counter() - now) * 1000, 3) if active else None
         clip = self.clip
         motor_error = str(getattr(reader, "motor_error", "") or "")
@@ -935,7 +1158,8 @@ class FeedbackService:
             output_label = "音频触觉"
         elif active:
             output_label = (
-                "HD Rumble 2" if device_kind == "switch2_pro"
+                "北通鲲鹏 50 · 双马达" if betop_active
+                else "HD Rumble 2" if device_kind == "switch2_pro"
                 else "HD Rumble" if device_kind == "switch_pro"
                 else "双马达震动" if device_kind in ("xinput", "ds4")
                 else "蓝牙震动与扳机" if device_kind == "dualsense_bt"
@@ -943,6 +1167,20 @@ class FeedbackService:
             )
         else:
             output_label = "就绪"
+
+        target_motors = (
+            [round(out.direct_motors[0], 4), round(out.direct_motors[1], 4)]
+            if out.direct_motors is not None
+            else [round(float(getattr(reader, "target_left", out.left)), 4), round(float(getattr(reader, "target_right", out.right)), 4)]
+        )
+        written_motors = [
+            round(float(getattr(reader, "written_left", 0.0)), 4),
+            round(float(getattr(reader, "written_right", 0.0)), 4),
+        ]
+        vid_val = int(getattr(reader, "vid", 0) or getattr(self._connected_device, "vid", 0) or 0)
+        pid_val = int(getattr(reader, "pid", 0) or getattr(self._connected_device, "pid", 0) or 0)
+        xinput_slot = getattr(reader, "index", None) if device_kind == "xinput" else None
+        activity_val = int(getattr(reader, "activity", getattr(self._connected_device, "activity", 0)) or 0)
 
         self.status = dict(
             usb=True,
@@ -953,6 +1191,19 @@ class FeedbackService:
             endpoint=self.endpoint,
             deviceKind=device_kind,
             deviceName=device_name,
+            deviceKey=dev_key,
+            activeDevicePreset=active_preset,
+            devicePresetSource=preset_source,
+            betopActive=betop_active,
+            calibrating=calibrating,
+            vid=f"0x{vid_val:04X}" if vid_val else "",
+            pidHex=f"0x{pid_val:04X}" if pid_val else "",
+            xinputSlot=xinput_slot,
+            targetMotors=target_motors,
+            writtenMotors=written_motors,
+            xinputSetCode=getattr(reader, "last_xinput_code", None),
+            writeErrors=int(getattr(reader, "write_error_count", 0) or 0),
+            suspectedVirtual=bool(device_kind == "xinput" and activity_val == 0),
             capabilities=caps.as_dict(),
             motorError=motor_error,
             xinputBoost=boost,

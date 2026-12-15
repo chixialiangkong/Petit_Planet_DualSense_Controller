@@ -45,7 +45,34 @@
     none: "未连接"
   };
   const sourceLabels = {audio:"音频识别", template:"样本匹配", controller:"手柄动作", manual:"手动测试"};
+  const devicePresetLabels = {
+    auto: "自动识别",
+    generic_xinput: "通用 XInput",
+    betop_kunpeng_50: "北通鲲鹏 50",
+    dualsense: "DualSense",
+    switch_pro: "Switch Pro"
+  };
+  const betopQuickLabels = {
+    soft: "轻柔模式",
+    balanced: "均衡模式",
+    strong: "强力模式",
+    immersive: "沉浸模式",
+    custom: "自定义模式"
+  };
+  const betopPreviews = [
+    ["FootstepSlow", "慢走试听"],
+    ["Footstep", "正常走路试听"],
+    ["FootstepSprint", "奔跑试听"],
+    ["JumpTakeoff", "跳跃试听"],
+    ["Landing", "落地试听"],
+    ["TreeChop", "砍树试听"],
+    ["MiningHit", "采矿试听"],
+    ["FishingBite", "鱼上钩试听"],
+    ["FishingPull", "收线试听"]
+  ];
+  const calLevels = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40];
   let cfg, state, samples, timer, page = 4, selection = "TreeChop", dirty = false, busy = false, waveSeq = 0, lastCaps = "", diagResult = null;
+  let calState = {running: false, side: "left", index: -1, lastLevel: 0.18, token: 0};
 
   const esc = s => String(s ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
   const api = async (op, body = {}) => {
@@ -107,6 +134,77 @@
     </div>`;
   }
 
+  function selectedPresetValue(){
+    const key = state?.deviceKey || "";
+    if(key && cfg?.devicePresets?.[key]) return cfg.devicePresets[key];
+    return cfg?.devicePreset || "auto";
+  }
+
+  function isBetopPanelVisible(){
+    const chosen = selectedPresetValue();
+    return chosen === "betop_kunpeng_50" || state?.activeDevicePreset === "betop_kunpeng_50" || !!state?.betopActive;
+  }
+
+  function betopSection(){
+    if(!cfg?.betop) return "";
+    const show = isBetopPanelVisible();
+    const b = cfg.betop;
+    const calButtons = calLevels.map(lv => `<button type="button" data-cal-step="${lv}">${Math.round(lv * 100)}%</button>`).join("");
+    return `<section class="fb-betop-card" id="fb-betop-card"${show ? "" : " hidden"}>
+      <div class="fb-live-head">
+        <h2>北通鲲鹏 50 专用调校（待实机微调预设）</h2>
+        <div class="fb-row">
+          ${Object.entries(betopQuickLabels).filter(([k]) => k !== "custom").map(([k, label]) =>
+            `<button type="button" class="${b.preset === k ? "primary" : ""}" data-betop-preset="${k}">${label}</button>`
+          ).join("")}
+          <button type="button" data-betop-preset="balanced">恢复北通推荐预设</button>
+        </div>
+      </div>
+      <p class="fb-betop-note">当前档位：<b>${esc(betopQuickLabels[b.preset] || b.preset)}</b>。北通鲲鹏 50 在 PC/XInput 模式下使用标准双马达通道，不支持 DualSense 自适应扳机与四声道音频触觉。请确认手柄 2 英寸彩屏中的机身震动未被关闭。</p>
+      <div class="fb-betop-grid">
+        <div class="fb-betop-col">
+          ${control("betop.globalGain", "北通全局震动强度", pct)}
+          ${control("betop.leftGain", "左马达增益（低频重震）", pct)}
+          ${control("betop.rightGain", "右马达增益（高频清脆）", pct)}
+          ${control("betop.minStartLeft", "左马达最低起振强度", [0, .45, .01])}
+          ${control("betop.minStartRight", "右马达最低起振强度", [0, .45, .01])}
+        </div>
+        <div class="fb-betop-col">
+          ${control("betop.kickBoost", "短脉冲启动增强", [0, .60, .01])}
+          ${control("betop.kickMs", "启动增强时长 (ms)", [0, 120, 1])}
+          ${control("betop.minDurationMs", "最短有效震动时间 (ms)", [0, 180, 5])}
+          ${control("betop.gamma", "震动响应曲线 (Gamma)", [.35, 1.50, .05])}
+          ${control("betop.maxOutput", "最大输出限制", pct)}
+        </div>
+      </div>
+      <div class="fb-betop-sub">
+        <h3>马达起振校准（5% → 40%，单次 300 ms）</h3>
+        <p>不能仅凭 XInputSetState 返回成功判定马达已转动。请分别测试左右马达，在手中第一次明显感受到震动时点击确认保存为起振参考值。</p>
+        <div class="fb-row">
+          <button type="button" data-cal-side="left" class="${calState.side === "left" ? "primary" : ""}">选左马达</button>
+          <button type="button" data-cal-side="right" class="${calState.side === "right" ? "primary" : ""}">选右马达</button>
+          ${action("calSweep", "逐级自动测试", "primary")}
+          ${action("calConfirm", "确认当前档位为起振值")}
+          ${action("calStop", "停止校准")}
+        </div>
+        <div class="fb-row fb-cal-steps">${calButtons}</div>
+        <p id="fb-cal-status">${calState.running ? `正在测试${calState.side === "left" ? "左" : "右"}马达：${Math.round(calState.lastLevel * 100)}%` : `当前选中${calState.side === "left" ? "左" : "右"}马达，最近测试档位：${Math.round(calState.lastLevel * 100)}%`}</p>
+      </div>
+      <div class="fb-betop-sub">
+        <h3>北通鲲鹏 50 动作震动试听（免进游戏）</h3>
+        <div class="fb-row">
+          ${action("motorLeft", "左马达测试")}
+          ${action("motorRight", "右马达测试")}
+          ${action("rumble", "双马达测试")}
+          ${action("cut", "停止测试")}
+        </div>
+        <div class="fb-row fb-preview-grid">
+          ${betopPreviews.map(([k, label]) => `<button type="button" data-betop-preview="${k}">${label}</button>`).join("")}
+        </div>
+      </div>
+    </section>`;
+  }
+
   function controls(){
     const row = (id, name) => {
       const base = "effects." + id;
@@ -138,11 +236,13 @@
       <div><strong>旧配置读取失败</strong><p>${esc(state.configError)}。点击下方按钮将自动备份旧文件并恢复默认设置。</p></div>
       <div class="fb-row">${action("reset", "备份并恢复默认设置", "primary")}</div>
     </section>` : "";
+    const chosenPreset = selectedPresetValue();
     return `${firstRunBanner}${configErrorBanner}
     <section class="fb-live-card">
       <div class="fb-live-head">
-        <h2>实时震动状态</h2>
+        <h2>实时震动状态与北通诊断</h2>
         <div class="fb-row">
+          <label class="fb-preset-inline"><span>设备预设</span><select id="fb-device-preset">${Object.entries(devicePresetLabels).map(([k, v]) => `<option value="${k}" ${k === chosenPreset ? "selected" : ""}>${v}</option>`).join("")}</select></label>
           ${action("diagnose", "检测震动问题", "primary")}
           ${diagResult ? action("copyDiag", "复制诊断报告") : ""}
         </div>
@@ -151,6 +251,7 @@
       <p id="fb-cap-hint" class="fb-cap-hint" hidden></p>
       <div id="fb-diag-box" class="fb-diag-box">${diagMarkup()}</div>
     </section>
+    ${betopSection()}
     <div class="fb-grid fb-controls">
       <section class="fb-actions-panel">
         <h2>动作震动</h2>
@@ -230,9 +331,12 @@
       line.classList.toggle("is-muted", blocked || !effect.enabled || silent);
     });
     const xinput = state?.deviceKind === "xinput";
+    const betopOn = isBetopPanelVisible();
     const isSwitch = ["switch_pro", "switch2_pro"].includes(state?.deviceKind);
     const hasSideTest = ["xinput", "switch_pro", "switch2_pro", "ds4", "dualsense_bt"].includes(state?.deviceKind);
-    $("#fb-xinput").hidden = !xinput;
+    const betopCard = $("#fb-betop-card");
+    if(betopCard) betopCard.hidden = !betopOn;
+    $("#fb-xinput").hidden = !xinput || betopOn;
     $("#fb-switch").hidden = !(isSwitch || ["ds4", "dualsense_bt"].includes(state?.deviceKind));
     $("#fb-switch").textContent = state?.deviceKind === "switch2_pro"
       ? "USB HD Rumble 2（实验性，待实机验证）。可分别测试左右握把和停止。"
@@ -487,19 +591,26 @@
       ? `${cfg?.effects?.[s.lastAction]?.name || s.lastAction}（${sourceLabels[s.lastActionSource] || s.lastActionSource || "—"}）`
       : "暂无";
     const writeErr = s.motorError || s.lastWriteError || "无";
+    const vidPid = (s.vid || caps.vid) ? `${s.vid || caps.vid} / ${s.pidHex || caps.pid || "—"}` : "—";
+    const slotText = typeof s.xinputSlot === "number" ? `槽位 ${s.xinputSlot + 1}${s.suspectedVirtual ? "（疑似虚拟手柄）" : ""}` : "非 XInput";
+    const presetName = devicePresetLabels[s.activeDevicePreset] || s.activeDevicePreset || "自动";
+    const presetSrc = s.devicePresetSource === "manual" ? "手动" : "自动";
+    const tm = s.targetMotors || [0, 0];
+    const wm = s.writtenMotors || [0, 0];
+    const xCode = s.xinputSetCode === 0 ? "0 (已下发)" : (s.xinputSetCode == null ? "尚未写入" : `错误 ${s.xinputSetCode}`);
     const items = [
       ["手柄型号", s.deviceName || "未连接"],
-      ["连接协议", transportLabels[caps.transport] || caps.transport || "未连接"],
-      ["震动输出通道", caps.outputProtocol || s.output || "未就绪"],
+      ["VID / PID · 槽位", `${vidPid} · ${slotText}`],
+      ["连接协议与输出通道", `${transportLabels[caps.transport] || caps.transport || "未连接"} · ${caps.outputProtocol || s.output || "未就绪"}`],
+      ["当前设备预设", `${presetName}（${presetSrc}）`],
+      ["马达目标 / 最近写入", `L ${Math.round(tm[0] * 100)}% / R ${Math.round(tm[1] * 100)}% · 写入 L ${Math.round(wm[0] * 100)}% / R ${Math.round(wm[1] * 100)}%`],
+      ["XInputSetState 回报", `${xCode}（失败 ${s.writeErrors ?? s.hidErrors ?? 0} 次）`],
       ["自动反馈", s.paused ? "已紧急停止" : (autoOn ? "已开启" : "已关闭")],
-      ["游戏进程", gameState],
-      ["游戏前台", s.gameRunning ? (s.foreground ? "位于前台" : "非前台") : "—"],
+      ["游戏进程与前台", `${gameState} · ${s.gameRunning ? (s.foreground ? "位于前台" : "非前台") : "—"}`],
       ["音频采集", audioState],
-      ["当前生效驱动", driverLabels[s.activeDriver] || s.activeDriver || "待命"],
-      ["备用反馈", s.usingFallback ? ("已启用 · " + (s.fallbackReason || "音频不可用")) : (s.activeDriver === "controller" ? "手动手柄动作模式" : "未触发")],
+      ["当前生效驱动 / 备用", `${driverLabels[s.activeDriver] || s.activeDriver || "待命"}${s.usingFallback ? "（备用：" + (s.fallbackReason || "音频不可用") + "）" : ""}`],
       ["最近成功动作", lastAct],
-      ["最近中断原因", lastInt],
-      ["最近写入错误", writeErr],
+      ["最近中断 / 写入错误", `${lastInt} · ${writeErr}`],
     ];
     grid.innerHTML = items.map(([k, v]) => `<div class="fb-kv"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("");
     const capHint = $("#fb-cap-hint");
@@ -695,6 +806,9 @@
       obj[k] = el.valueAsNumber;
     }
     if(el.type === "range") el.nextElementSibling.value = Math.round(obj[k] * 100) + "%";
+    if(el.dataset.bind.startsWith("betop.") && k !== "preset"){
+      cfg.betop.preset = "custom";
+    }
     if(page === 4) syncControls();
     dirty = true;
     note("修改尚未保存");
@@ -702,6 +816,16 @@
   });
 
   panel.addEventListener("change", async ({target: el}) => {
+    if(el.id === "fb-device-preset"){
+      try{
+        await api("set_device_preset", {preset: el.value, deviceKey: state?.deviceKey || ""});
+        await fetchState(true);
+        note("设备预设已保存：" + (devicePresetLabels[el.value] || el.value));
+      } catch(e){
+        note(e.message, true);
+      }
+      return;
+    }
     if(el.id === "fb-picker"){ selection = el.value; render(); }
     if(el.id === "fb-wav" && el.files.length){
       try{
@@ -736,9 +860,24 @@
   panel.addEventListener("click", async ev => {
     const el = ev.target.closest("button");
     if(!el) return;
-    const {op, remove, page: target} = el.dataset;
+    const {op, remove, page: target, betopPreset, betopPreview, calSide, calStep} = el.dataset;
     if(op === "close"){ close(true); return; }
+    if(calSide){
+      calState.side = calSide;
+      render();
+      return;
+    }
+    if(op === "calStop"){
+      calState.running = false;
+      calState.token += 1;
+      try{ await api("calibrate", {stop: true}); } catch(_){}
+      render();
+      note("已停止马达起振校准");
+      return;
+    }
     if(el.id === "fb-emergency"){
+      calState.running = false;
+      calState.token += 1;
       try{
         await api(state?.paused ? "resume" : "stop");
         await fetchState();
@@ -756,9 +895,71 @@
       render();
       return;
     }
+    if(calStep !== undefined){
+      const level = Number(calStep);
+      calState.running = false;
+      calState.token += 1;
+      calState.lastLevel = level;
+      try{
+        await api("calibrate", {side: calState.side, level, duration: 0.30});
+        const st = $("#fb-cal-status");
+        if(st) st.textContent = `已向${calState.side === "left" ? "左" : "右"}马达下发 ${Math.round(level * 100)}% 测试（300 ms），请确认是否感受到明显震动。`;
+        note(`已发送${calState.side === "left" ? "左" : "右"}马达 ${Math.round(level * 100)}% 起振校准脉冲`);
+      } catch(e){
+        note(e.message, true);
+      }
+      return;
+    }
+    if(op === "calSweep"){
+      const token = ++calState.token;
+      calState.running = true;
+      (async () => {
+        for(let i = 0; i < calLevels.length; i++){
+          if(token !== calState.token || !calState.running) return;
+          const level = calLevels[i];
+          calState.index = i;
+          calState.lastLevel = level;
+          const st = $("#fb-cal-status");
+          if(st) st.textContent = `正在逐级测试${calState.side === "left" ? "左" : "右"}马达：${Math.round(level * 100)}%（感受到震动后立即点「确认当前档位为起振值」或「停止校准」）`;
+          try{
+            await api("calibrate", {side: calState.side, level, duration: 0.30});
+          } catch(e){
+            calState.running = false;
+            note(e.message, true);
+            return;
+          }
+          await new Promise(r => setTimeout(r, 750));
+        }
+        if(token === calState.token){
+          calState.running = false;
+          const st = $("#fb-cal-status");
+          if(st) st.textContent = "逐级测试已完成（5%–40%）。可点选具体档位复测并保存。";
+        }
+      })();
+      return;
+    }
     busy = true;
     try{
-      if(remove){
+      if(betopPreset){
+        await api("betop_quick_preset", {preset: betopPreset});
+        await fetchState(true);
+        note("已应用北通鲲鹏 50 预设：" + (betopQuickLabels[betopPreset] || betopPreset));
+      } else if(betopPreview){
+        await save();
+        await api("betop_preview", {action: betopPreview});
+        const label = betopPreviews.find(([k]) => k === betopPreview)?.[1] || betopPreview;
+        note("正在试听：" + label);
+      } else if(op === "calConfirm"){
+        calState.running = false;
+        calState.token += 1;
+        const field = calState.side === "left" ? "minStartLeft" : "minStartRight";
+        cfg.betop[field] = calState.lastLevel;
+        cfg.betop.preset = "custom";
+        await api("save", {config: {betop: cfg.betop}});
+        dirty = false;
+        await fetchState(true);
+        note(`已将${calState.side === "left" ? "左" : "右"}马达起振参考值保存为 ${Math.round(calState.lastLevel * 100)}%`);
+      } else if(remove){
         if(!confirm("删除这个样本和录音？")) return;
         await api("remove", {key: remove});
         await fetchState(true);
