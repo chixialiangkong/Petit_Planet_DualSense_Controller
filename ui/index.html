@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -263,12 +263,13 @@
             <span id="buildModeBadge" class="plate-tag">普通模式</span>
           </div>
           <p style="font-size:11px;color:var(--ink-3);margin:0 0 8px;line-height:1.5">
-            按 Y 发出 K（星球建设）时自动切入本层，长按 B 发出 Esc（退出编辑器）时自动切回，无需手动切换。
+            按 RB + Y 发出 K（星球建设）时自动切入本层，长按 B 发出 Esc（退出编辑器）时自动切回，无需手动切换。
             建造中 B 短按 = 只发一次 Esc（取消当前操作，如移动错位），不会退出本层。
             三组工具（道路/印花、河流、山体）统一用十字键四向点按：↑=工具1、↓=工具2、←=工具3、→=工具4，
             点按 RB 循环切换当前组（徽章显示），只有当前组的工具键生效；
             长按↑=旋转印花、短按↑=工具1，X/□=回收物品，Y/△=找角度。RB+↑/↓=滚轮推拉远近、RB+LT 撤销、RB+RT 重做。
             其余键位自动继承普通方案，下方键位仅作用于建造模式，点击可改键并单独保存。
+            若发现世界里的背包等键位错乱（编辑器跟着退），长按一次 B 即可复位。
           </p>
           <div class="action-list" id="buildActions"></div>
         </section>
@@ -315,7 +316,7 @@
               <div class="stickview" id="viewL">
                 <div class="stick-deadzone" id="dzCircleL"></div>
                 <svg class="stick-vector" viewBox="0 0 100 100" aria-hidden="true">
-                  <line id="vecL" x1="50" y1="50" x2="50" y2="50" stroke="#4DA3FF" stroke-width="2.4" stroke-linecap="round"/>
+                  <line id="vecL" x1="50" y1="50" x2="50" y2="50" stroke="#7BB8FF" stroke-width="2.4" stroke-linecap="round"/>
                   <circle cx="50" cy="50" r="2.2" fill="#B5CBE4"/>
                   <g id="puckL">
                     <circle cx="50" cy="52" r="8.8" fill="#14233C" opacity=".14"/>
@@ -329,7 +330,7 @@
               <div class="stickview" id="viewR">
                 <div class="stick-deadzone" id="dzCircleR"></div>
                 <svg class="stick-vector" viewBox="0 0 100 100" aria-hidden="true">
-                  <line id="vecR" x1="50" y1="50" x2="50" y2="50" stroke="#4DA3FF" stroke-width="2.4" stroke-linecap="round"/>
+                  <line id="vecR" x1="50" y1="50" x2="50" y2="50" stroke="#7BB8FF" stroke-width="2.4" stroke-linecap="round"/>
                   <circle cx="50" cy="50" r="2.2" fill="#B5CBE4"/>
                   <g id="puckR">
                     <circle cx="50" cy="52" r="8.8" fill="#14233C" opacity=".14"/>
@@ -413,7 +414,7 @@
           <p style="font-size:12px;color:var(--ink-3);margin:-2px 0 10px">
             用十字键移动，按确认键选择。普通对白出现继续提示后也可按确认。背包顶行或底行可继续滚动，最右列再按右进入分类栏。物品详情支持十字键上下或数字键定位操作。
           </p>
-          <p id="cfgMenuNavHint" style="font-size:12px;color:#b45309;margin:-6px 0 10px;display:none">
+          <p id="cfgMenuNavHint" style="font-size:12px;color:#E0A33A;margin:-6px 0 10px;display:none">
             ⚠️ 当前构建未包含截屏识别模块，此开关暂不生效。
           </p>
           <label class="check-row">

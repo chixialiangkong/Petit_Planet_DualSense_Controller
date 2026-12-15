@@ -1487,7 +1487,7 @@ class AssetTests(unittest.TestCase):
             self.assertIn(token, html)
         for symbol in ("triangle", "circle", "square", "cross"):
             self.assertIn(symbol, html)
-        self.assertIn("color-scheme:light", html)
+        self.assertIn("color-scheme:dark", html)
         self.assertNotIn("MaaPetit", html)
 
     def test_no_legacy_automation_files_left(self):

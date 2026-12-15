@@ -120,9 +120,9 @@ const MODELS = {
 /* ============================================================
    Steam 风格极简技术线稿 SVG 渲染器（含 DualSense 实时触控板可视化）
    ============================================================ */
-const STROKE_INK = "#1B2029";
+const STROKE_INK = "#C9D2DE";
 const STROKE_SEAM = "#8F9CAE";
-const ACCENT_RING = "#237AE8";
+const ACCENT_RING = "#4E9BFF";
 
 function pressedRing(cx, cy, r){
   return `<circle class="ring" cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${ACCENT_RING}" stroke-width="2.2"/>`;
@@ -146,10 +146,10 @@ function psSymbol(kind, cx, cy, s, color){
 
 function wfStick(name, cx, cy, r){
   return `<g class="stick" data-stick="${name}">
-    <circle cx="${cx}" cy="${cy}" r="${r + 2}" fill="#F8FAFD" stroke="${STROKE_INK}" stroke-width="1.4"/>
+    <circle cx="${cx}" cy="${cy}" r="${r + 2}" fill="#1A1F27" stroke="${STROKE_INK}" stroke-width="1.4"/>
     <circle class="stickring" cx="${cx}" cy="${cy}" r="${r + 5.5}" fill="none" stroke="${ACCENT_RING}" stroke-width="2"/>
     <g class="cap" data-cx="${cx}" data-cy="${cy}">
-      <circle class="wf-stick-cap" cx="${cx}" cy="${cy}" r="${r - 4.5}" fill="#FFFFFF" stroke="${STROKE_INK}" stroke-width="1.6"/>
+      <circle class="wf-stick-cap" cx="${cx}" cy="${cy}" r="${r - 4.5}" fill="#161A20" stroke="${STROKE_INK}" stroke-width="1.6"/>
       <circle cx="${cx}" cy="${cy}" r="${r - 10.5}" fill="none" stroke="${STROKE_SEAM}" stroke-width="1.2"/>
     </g>
     <g class="btn" data-act="${name === "left" ? "l3" : "r3"}">
@@ -206,8 +206,8 @@ function wfDpadCross(cx, cy, dish){
     ["dpad_right", cx + 16.5, cy, `${cx + 20},${cy} ${cx + 15},${cy - 3} ${cx + 15},${cy + 3}`]
   ];
   return `<g class="dpad">
-    ${dish ? `<circle cx="${cx}" cy="${cy}" r="27" fill="#F8FAFD" stroke="${STROKE_INK}" stroke-width="1.4"/>` : ""}
-    <path d="${cross}" fill="#FFFFFF" stroke="${STROKE_INK}" stroke-width="1.5" stroke-linejoin="round"/>
+    ${dish ? `<circle cx="${cx}" cy="${cy}" r="27" fill="#1A1F27" stroke="${STROKE_INK}" stroke-width="1.4"/>` : ""}
+    <path d="${cross}" fill="#161A20" stroke="${STROKE_INK}" stroke-width="1.5" stroke-linejoin="round"/>
     ${dish ? `<circle cx="${cx}" cy="${cy}" r="6" fill="none" stroke="${STROKE_SEAM}" stroke-width="1.1"/>` : ""}
     ${dirs.map(([act, px, py, pts]) => `<g class="btn" data-act="${act}">
       ${pressedRing(px, py, 8.5)}
@@ -281,16 +281,16 @@ function buildPad(kind){
         <line x1="449" y1="108" x2="445" y2="168" stroke="#6BB6FF" stroke-width="2" stroke-linecap="round" opacity=".8"/>
         <g id="tpMouseGuides" opacity="0">
           <line x1="380" y1="102" x2="380" y2="186" stroke="#8FBDF2" stroke-width="1.1" stroke-dasharray="3 3"/>
-          <text x="348" y="148" text-anchor="middle" font-size="10" font-weight="600" fill="#4A7BB8">左键</text>
-          <text x="412" y="148" text-anchor="middle" font-size="10" font-weight="600" fill="#4A7BB8">右键</text>
+          <text x="348" y="148" text-anchor="middle" font-size="10" font-weight="600" fill="#7FA8D8">左键</text>
+          <text x="412" y="148" text-anchor="middle" font-size="10" font-weight="600" fill="#7FA8D8">右键</text>
         </g>
         <g id="tpGestureGuides" opacity="0.62">
-          <text x="380" y="113" text-anchor="middle" font-size="9" font-weight="600" fill="#6D7D94" id="tpHintUp">↑ 地图</text>
-          <text x="380" y="185" text-anchor="middle" font-size="9" font-weight="600" fill="#6D7D94" id="tpHintDown">↓ 相机</text>
-          <text x="344" y="148" text-anchor="middle" font-size="9" font-weight="600" fill="#6D7D94" id="tpHintLeft">← 足迹</text>
-          <text x="416" y="148" text-anchor="middle" font-size="9" font-weight="600" fill="#6D7D94" id="tpHintRight">备忘 →</text>
+          <text x="380" y="113" text-anchor="middle" font-size="9" font-weight="600" fill="#93A1B4" id="tpHintUp">↑ 地图</text>
+          <text x="380" y="185" text-anchor="middle" font-size="9" font-weight="600" fill="#93A1B4" id="tpHintDown">↓ 相机</text>
+          <text x="344" y="148" text-anchor="middle" font-size="9" font-weight="600" fill="#93A1B4" id="tpHintLeft">← 足迹</text>
+          <text x="416" y="148" text-anchor="middle" font-size="9" font-weight="600" fill="#93A1B4" id="tpHintRight">备忘 →</text>
         </g>
-        <circle id="tpFinger" cx="380" cy="144" r="6" fill="#237AE8" stroke="#FFFFFF" stroke-width="2" opacity="0"/>
+        <circle id="tpFinger" cx="380" cy="144" r="6" fill="#4E9BFF" stroke="#161A20" stroke-width="2" opacity="0"/>
       </g>
       <g>${dots5}${dots4}</g>`;
     centerBtns = `
@@ -380,7 +380,7 @@ function buildPad(kind){
 
   return `<svg viewBox="132 58 496 356" role="img" aria-label="${m.name}">
     ${wfShoulders(shell, m.gear)}
-    <path d="${path}" fill="#FFFFFF" stroke="${STROKE_INK}" stroke-width="2.1" stroke-linejoin="round"/>
+    <path d="${path}" fill="#161A20" stroke="${STROKE_INK}" stroke-width="2.1" stroke-linejoin="round"/>
     ${seams}
     ${details}
     ${wfStick("left", m.sticks.left[0], m.sticks.left[1], 27)}
@@ -395,23 +395,23 @@ function avatarIcon(kind){
   const stroke = `fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"`;
   if(kind === "playstation"){
     return `<svg viewBox="0 0 40 40" width="42" height="42">
-      <path d="M20 7.5 24.4 15H15.6Z" ${stroke} stroke="#237AE8"/>
+      <path d="M20 7.5 24.4 15H15.6Z" ${stroke} stroke="#4E9BFF"/>
       <circle cx="29" cy="20" r="3.6" ${stroke}/>
       <rect x="7.4" y="16.4" width="7.2" height="7.2" rx="1.2" ${stroke}/>
-      <path d="M16.8 26.8 23.2 33.2M23.2 26.8 16.8 33.2" ${stroke} stroke="#237AE8"/>
+      <path d="M16.8 26.8 23.2 33.2M23.2 26.8 16.8 33.2" ${stroke} stroke="#4E9BFF"/>
     </svg>`;
   }
   if(kind === "switch"){
     return `<svg viewBox="0 0 40 40" width="42" height="42">
-      <rect x="7" y="8" width="11" height="24" rx="5.5" fill="none" stroke="#1D2129" stroke-width="2"/>
-      <rect x="22" y="8" width="11" height="24" rx="5.5" fill="#E7F2FE" stroke="#237AE8" stroke-width="2"/>
-      <circle cx="12.5" cy="15.5" r="2.2" fill="#1D2129"/>
-      <circle cx="27.5" cy="24" r="2.2" fill="#237AE8"/>
+      <rect x="7" y="8" width="11" height="24" rx="5.5" fill="none" stroke="#E6EAF0" stroke-width="2"/>
+      <rect x="22" y="8" width="11" height="24" rx="5.5" fill="#17293F" stroke="#4E9BFF" stroke-width="2"/>
+      <circle cx="12.5" cy="15.5" r="2.2" fill="#E6EAF0"/>
+      <circle cx="27.5" cy="24" r="2.2" fill="#4E9BFF"/>
     </svg>`;
   }
   return `<svg viewBox="0 0 40 40" width="42" height="42">
-    <circle cx="20" cy="20" r="13.5" fill="none" stroke="#1D2129" stroke-width="2"/>
-    <path d="M12.5 12.5c4.2 3.6 10.8 10.2 15 15M27.5 12.5c-4.2 3.6-10.8 10.2-15 15" stroke="#237AE8" stroke-width="2.2" stroke-linecap="round"/>
+    <circle cx="20" cy="20" r="13.5" fill="none" stroke="#E6EAF0" stroke-width="2"/>
+    <path d="M12.5 12.5c4.2 3.6 10.8 10.2 15 15M27.5 12.5c-4.2 3.6-10.8 10.2-15 15" stroke="#4E9BFF" stroke-width="2.2" stroke-linecap="round"/>
   </svg>`;
 }
 
@@ -575,7 +575,7 @@ function renderActionLists(){
     const isHit = activeActions.has(spec.id);
     const sharers = sharersOf(spec.id, chord, table);
     const shareTxt = sharers.length
-      ? `<span style="color:var(--accent,#c0392b);font-size:10px">与 ${sharers.join("、")} 共用</span>` : "";
+      ? `<span style="color:var(--accent,#FF7A6B);font-size:10px">与 ${sharers.join("、")} 共用</span>` : "";
     return `<button type="button" class="action-row${isEditing ? " editing" : ""}${isHit ? " live-hit" : ""}" data-action-id="${spec.id}" data-scope="${table === buildTable ? "build" : "normal"}">
       <span class="action-meta">
         <strong>${spec.name}</strong>
