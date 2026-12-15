@@ -30,7 +30,7 @@ from gamepad.hid_native import (
     NativeHidReader,
     encode_switch_hd_rumble,
 )
-from gamepad.profiles import Kind
+from gamepad.profiles import Kind, classify_detail
 
 
 class _FakeKernel32:
@@ -199,6 +199,60 @@ class SwitchProRumbleTests(unittest.TestCase):
 
 
 class XInputAdapterTests(unittest.TestCase):
+    def test_apex5_wired_xusb_and_generic_names(self) -> None:
+        for product in ("Controller (Flydigi APEX5 )", "Xbox 360 Controller for Windows", ""):
+            kind, name, vendor, domestic = classify_detail(0x37D7, 0x2501, product)
+            self.assertEqual((kind, vendor, domestic), (Kind.XBOX, "飞智 Flydigi", True))
+            self.assertIn("八爪鱼 5", name)
+        self.assertTrue(classify_detail(0, 0, "APEX5")[3])
+        self.assertTrue(classify_detail(0x2DC8, 0, "Xbox Controller")[3])
+        self.assertFalse(classify_detail(0x045E, 0x028E, "Xbox Controller")[3])
+
+    def test_reconnection_refreshes_cached_motor_output_and_preserves_stop(self) -> None:
+        xi = XInputBackend()
+        xi.dll, xi.available = _FakeXInputDll(), True
+        mgr = GamepadManager(xinput=xi)
+        dev = Device(index=2, kind=Kind.XBOX, name="Flydigi APEX5")
+        adapter = mgr.feedback_reader(dev)
+        writer = Writer()
+        writer.thread.start()
+        try:
+            for cycle in range(2):
+                writer.set(adapter, Output(.45))
+                deadline = time.monotonic() + .5
+                while xi.dll.calls.count((2, 65535, 0)) < cycle + 1 and time.monotonic() < deadline:
+                    time.sleep(.002)
+                self.assertEqual(xi.dll.calls[-2:], [(2, 0, 0), (2, 65535, 0)])
+                self.assertEqual(xi.dll.calls.count((2, 65535, 0)), cycle + 1)
+                if cycle == 0:
+                    xi.dll.connected = False
+                    self.assertFalse(mgr.read(dev).connected)
+                    self.assertIsNone(mgr.feedback_reader(dev))
+                    self.assertIn(2, xi._rumbling)
+                    xi.dll.connected = True
+                    self.assertTrue(mgr.read(dev).connected)
+                    self.assertIs(mgr.feedback_reader(dev), adapter)
+        finally:
+            writer.close()
+            mgr.close()
+        self.assertEqual(xi.dll.calls[-1], (2, 0, 0))
+
+    def test_start_compensation_keeps_silence_and_full_scale(self) -> None:
+        self.assertEqual(_xinput_motor_scale(.01, .40), 0)
+        self.assertAlmostEqual(_xinput_motor_scale(.225, 0), .5)
+        self.assertAlmostEqual(_xinput_motor_scale(.225, .30), .65)
+        self.assertAlmostEqual(_xinput_motor_scale(.45, .30), 1.)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Presets(Path(tmp))
+            self.assertEqual(store.config["xinputStart"], .12)
+            store.update({"xinputStart": .12})
+            self.assertNotIn("xinputStart", store.file.read_text(encoding="utf8"))
+            for value in (-.1, .41, True, float("nan")):
+                with self.assertRaises(ValueError):
+                    store.update({"xinputStart": value})
+            store.update({"xinputStart": .26})
+            self.assertEqual(Presets(Path(tmp)).config["xinputStart"], .26)
+
     def test_motor_scale_deadzone_and_range(self) -> None:
         self.assertEqual(_xinput_motor_scale(0.0), 0.0)
         self.assertEqual(_xinput_motor_scale(0.01), 0.0)
@@ -250,6 +304,56 @@ class XInputAdapterTests(unittest.TestCase):
 
 
 class MultiControllerFeedbackServiceTests(unittest.TestCase):
+    def test_apex5_motor_tests_isolate_sides_and_report_failed_write(self) -> None:
+        xi = XInputBackend()
+        xi.dll, xi.available = _FakeXInputDll(), True
+        adapter = XInputFeedbackAdapter(xi, 1, "Flydigi APEX5")
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = FeedbackService(store=Presets(Path(tmp)))
+            svc.store.update({"xinputStart": .30, "gain": .5})
+            _prep_service(svc, _FakeAudio())
+            svc.publish(adapter, {}, (), False, False, False)
+            with mock.patch.object(svc.worker, "is_alive", return_value=True):
+                for op, side in (("motorLeft", 1), ("motorRight", 2)):
+                    svc.command(op, {})
+                    svc._tick(time.perf_counter())
+                    out = svc.writer.desired[1]
+                    self.assertAlmostEqual(out.xinput_start, .30)
+                    self.assertTrue(adapter.write_output(out))
+                    call = xi.dll.calls[-1]
+                    self.assertEqual(call[0], 1)
+                    self.assertGreater(call[side], .30 * 65535)
+                    self.assertEqual(call[3 - side], 0)
+                with mock.patch.object(xi, "set_motors", return_value=False):
+                    self.assertFalse(adapter.write_output(Output(.35)))
+                svc._tick(time.perf_counter())
+                self.assertIn("写入失败", svc.status["motorError"])
+                self.assertTrue(adapter.write_output(Output()))
+                self.assertTrue(adapter.write_output(Output(.35)))
+                svc._tick(time.perf_counter())
+                self.assertFalse(svc.status["motorError"])
+
+    def test_motor_tests_respect_mute_emergency_and_device_kind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = FeedbackService(store=Presets(Path(tmp)))
+            svc.store.update({"outputs": {"left": {"enabled": False}}})
+            adapter = XInputFeedbackAdapter(mock.Mock(available=True), 0)
+            svc.publish(adapter, {}, (), False, False, False)
+            with mock.patch.object(svc.worker, "is_alive", return_value=True):
+                with self.assertRaisesRegex(ValueError, "握把"):
+                    svc.command("motorLeft", {})
+                with self.assertRaises(ValueError):
+                    svc.command("motorRight", {"strength": "invalid"})
+                svc.command("motorRight", {})
+                svc.stop(True)
+                with self.assertRaisesRegex(ValueError, "紧急停止"):
+                    svc.command("motorRight", {})
+                svc.command("resume", {})
+                svc.publish(object(), {}, (), False, False, False)
+                with self.assertRaisesRegex(ValueError, "XInput"):
+                    svc.command("motorRight", {})
+                self.assertFalse(svc.commands)
+
     def test_xinput_service_skips_wasapi_probe_drives_motors_and_rejects_dualsense_only_ops(self) -> None:
         dll = _FakeXInputDll(connected=True)
         xi = XInputBackend()
@@ -352,6 +456,18 @@ class MultiControllerFeedbackServiceTests(unittest.TestCase):
 
 
 class DaemonMultiControllerFeedbackTests(unittest.TestCase):
+    def test_stopped_service_cannot_bypass_muted_grips_via_raw_xinput(self) -> None:
+        daemon = Daemon(Hub())
+        daemon.devices = [Device(index=0, kind=Kind.XBOX, name="Flydigi APEX5")]
+        daemon.feedback = mock.Mock(inhibit=False)
+        daemon.feedback.worker.is_alive.return_value = False
+        with mock.patch.object(daemon.manager, "rumble") as raw:
+            ok, reason, blocked = daemon.rumble_detailed()
+            self.assertFalse(ok)
+            self.assertTrue(blocked)
+            self.assertIn("服务未运行", reason)
+            raw.assert_not_called()
+
     def test_daemon_publishes_xinput_and_switch_pro_to_feedback_service(self) -> None:
         dll = _FakeXInputDll(connected=True)
         xi = XInputBackend()
