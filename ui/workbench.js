@@ -37,7 +37,6 @@ const DEFAULT_ACTIONS = [
   {id:"dig_soil", name:"挖土（种植模式）", group:"core", key_label:"1", mode:"tap", default_chord:"l1+west"},
   {id:"sow_seed", name:"撒种（种植模式）", group:"core", key_label:"2", mode:"tap", default_chord:"l1+south"},
   {id:"water_crop", name:"浇水（种植模式）", group:"core", key_label:"3", mode:"tap", default_chord:"l1+east"},
-  {id:"build_toggle", name:"切换建造模式（长按←）", group:"build", key_label:"", mode:"long", default_chord:"dpad_left"},
   {id:"build_rotate", name:"旋转物体 / 旋转印花（长按↑）", group:"build", key_label:"E", mode:"long", default_chord:""},
   {id:"build_focus", name:"找角度回到物体", group:"build", key_label:"F", mode:"tap", default_chord:""},
   {id:"build_reclaim", name:"回收物品 / 捡取掉落物", group:"build", key_label:"R", mode:"tap", default_chord:""},
@@ -48,10 +47,13 @@ const DEFAULT_ACTIONS = [
   {id:"build_river_1", name:"河流·布置（池塘 / 河流）", group:"build", key_label:"1", mode:"tap", default_chord:""},
   {id:"build_river_2", name:"河流·删除（移除水体）", group:"build", key_label:"2", mode:"tap", default_chord:""},
   {id:"build_river_3", name:"河流·修整边缘", group:"build", key_label:"3", mode:"tap", default_chord:""},
+  {id:"build_river_4", name:"河流·工具 4", group:"build", key_label:"4", mode:"tap", default_chord:""},
   {id:"build_hill_1", name:"山体·布置（加高地形）", group:"build", key_label:"1", mode:"tap", default_chord:""},
   {id:"build_hill_2", name:"山体·删除（降低地形）", group:"build", key_label:"2", mode:"tap", default_chord:""},
   {id:"build_hill_3", name:"山体·修整边缘", group:"build", key_label:"3", mode:"tap", default_chord:""},
+  {id:"build_hill_4", name:"山体·工具 4", group:"build", key_label:"4", mode:"tap", default_chord:""},
   {id:"build_tool_cycle", name:"切换工具组（点按 RB）", group:"build", key_label:"", mode:"tap", default_chord:""},
+  {id:"build_view", name:"旋转视角（按住右键）", group:"build", key_label:"鼠标右键", mode:"hold", default_chord:""},
   {id:"build_undo", name:"撤销（RB+LT）", group:"build", key_label:"Ctrl+Z", mode:"tap", default_chord:""},
   {id:"build_redo", name:"重做（RB+RT）", group:"build", key_label:"Ctrl+Shift+Z", mode:"tap", default_chord:""}
 ];
@@ -60,11 +62,11 @@ const BUILD_GROUPS = ["道路 / 印花", "河流", "山体"];
 
 // 建造模式的默认覆盖层：只列差异键，运行时叠加到普通绑定上。
 const DEFAULT_BUILD_OVERRIDES = {
-  build_toggle:"dpad_left", build_rotate:"dpad_up", build_focus:"north", build_reclaim:"west",
-  // 三组工具统一十字键点按，靠 build_tool_group 只激活当前组。
-  build_tool_1:"dpad_up", build_tool_2:"dpad_down", build_tool_3:"dpad_right", build_tool_4:"l1+dpad_up",
-  build_river_1:"dpad_up", build_river_2:"dpad_down", build_river_3:"dpad_right",
-  build_hill_1:"dpad_up", build_hill_2:"dpad_down", build_hill_3:"dpad_right",
+  build_rotate:"dpad_up", build_focus:"north", build_reclaim:"west",
+  // 三组工具统一十字键四向点按（↑=1 ↓=2 ←=3 →=4），靠 build_tool_group 只激活当前组。
+  build_tool_1:"dpad_up", build_tool_2:"dpad_down", build_tool_3:"dpad_left", build_tool_4:"dpad_right",
+  build_river_1:"dpad_up", build_river_2:"dpad_down", build_river_3:"dpad_left", build_river_4:"dpad_right",
+  build_hill_1:"dpad_up", build_hill_2:"dpad_down", build_hill_3:"dpad_left", build_hill_4:"dpad_right",
   build_tool_cycle:"r1", build_undo:"r1+l2", build_redo:"r1+r2",
   wheel_up:"r1+dpad_up", wheel_down:"r1+dpad_down",
   bag:"", planet_build:"", precision_plant:"", map:"", emote:"", meal:"", camera:"", starbay:"",
@@ -586,7 +588,7 @@ function renderActionLists(){
   const buildHost = document.getElementById("buildActions");
   if(buildHost){
     const groupPrefix = ["build_tool_", "build_river_", "build_hill_"][buildToolGroup];
-    const order = {build_toggle:0, build_rotate:1, build_focus:2, build_reclaim:3,
+    const order = {build_rotate:1, build_focus:2, build_reclaim:3,
       build_tool_1:4, build_tool_2:5, build_tool_3:6, build_tool_4:7, build_tool_cycle:8,
       build_undo:9, build_redo:10};
     const groups = actionsCatalog.filter(a => a.group === "build").sort((a,b) =>
@@ -629,7 +631,6 @@ const LAYOUT_NOTES = {
   star_sea: "RB 短按松开；按住 RB 则慢走",
   wheel_up: "RB 按住 + 十字键↑（推拉拉近）",
   wheel_down: "RB 按住 + 十字键↓（推拉拉远）",
-  build_toggle: "长按←进出建造模式；普通模式短按←为种植切换",
   build_rotate: "建造模式长按↑；短按↑为当前工具组工具 1",
   build_reclaim: "建造模式 X/□；普通模式 X 为背包",
   build_focus: "建造模式 Y/△；普通模式 Y 为星球建设",

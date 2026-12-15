@@ -306,9 +306,8 @@ class Daemon:
         self._menu_armed = False
         self._bag_direction: tuple[float, frozenset[Button]] | None = None
         self._last_menu_at = 0.0
-        # 建造模式：长按十字键←切换。latched 防止一次长按连续翻转多次。
+        # 建造层：状态只由游戏编辑器驱动（Y→K 进、长按 B→Esc 出），没有手动开关。
         self._build_mode = False
-        self._build_toggle_latched = False
         # 建造工具组：点按 RB 在 道路/印花 → 河流 → 山体 间循环。
         self._build_tool_group = 0
         self._tool_cycle_latched = False
@@ -469,7 +468,6 @@ class Daemon:
             data = self.store.reset()
             self.resolver.reset()
             self._build_mode = False
-            self._build_toggle_latched = False
             self._build_tool_group = 0
             self._tool_cycle_latched = False
             self.hub.publish(
@@ -779,25 +777,28 @@ class Daemon:
         return profile
 
     def _apply_build_toggle(self, held: set[str], tapped: set[str]) -> None:
-        """长按←切建造模式、点按 RB 循环工具组；两类内部动作都不发键，从输出里剔除。
+        """让建造层跟随游戏编辑器，并处理点按 RB 循环工具组这两个内部动作。
 
-        output 为空串本就不发键；这里显式移除，避免出现在 active_actions 里误导。
-        latch 保证一次动作只翻转一次，松开后才解锁。RB 的组合键（撤销/重做、
-        山体工具）成立时 r1 进入 _modifier_used，点按不会误触发工具组切换。
+        output 为空串本就不发键；这里显式移除循环动作，避免出现在 active_actions
+        里误导。RB 的组合键（撤销/重做、滚轮）成立时 r1 进入 _modifier_used，
+        点按不会误触发工具组切换。
+
+        建造层的进出没有手动开关，只认游戏侧信号：Y 发出的 K 是「进星球建设」，
+        长按 B 发出的 Esc 是「退出编辑器」。这两个键都由本程序自己发出，所以能
+        直接拿来同步，用户不必再记一个额外的切换键。
         """
-        toggling = "build_toggle" in held or "build_toggle" in tapped
         cycling = "build_tool_cycle" in held or "build_tool_cycle" in tapped
-        held.discard("build_toggle")
-        tapped.discard("build_toggle")
         held.discard("build_tool_cycle")
         tapped.discard("build_tool_cycle")
 
-        if toggling and not self._build_toggle_latched:
-            self._build_toggle_latched = True
-            self._build_mode = not self._build_mode
-            self.hub.publish(build_mode=self._build_mode)
-        elif not toggling:
-            self._build_toggle_latched = False
+        if "planet_build" in tapped:
+            if not self._build_mode:
+                self._build_mode = True
+                self.hub.publish(build_mode=True)
+        elif (tapped | held) & {"phone", "close_ui"}:
+            if self._build_mode:
+                self._build_mode = False
+                self.hub.publish(build_mode=False)
 
         if cycling and not self._tool_cycle_latched:
             self._tool_cycle_latched = True

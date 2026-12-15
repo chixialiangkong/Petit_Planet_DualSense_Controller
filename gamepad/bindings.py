@@ -133,19 +133,18 @@ ACTION_CATALOG: tuple[ActionSpec, ...] = (
     ActionSpec("sow_seed", "撒种（种植模式）", "core", "2", "2", "tap", "l1+south"),
     ActionSpec("water_crop", "浇水（种植模式）", "core", "3", "3", "tap", "l1+east"),
     # ---- 建造模式专属动作（group=build）----
-    # 长按十字键← 切换进/出建造模式（复用与十字键↑相同的 long/tap 两用机制：
-    # 普通模式短按←=精准种植 T，长按←=进入建造；建造模式短按←=回收物品 R，
-    # 长按←=退出建造）。build_toggle 的 output 为空串，仅切换上下文，不向游戏发键。
-    ActionSpec("build_toggle", "切换建造模式（长按←）", "build", "", "", "long", "dpad_left"),
+    # 建造层不再有「手动切换」动作：进层由 Y 发出的 K 触发、出层由长按 B 发出的
+    # Esc 触发（见 daemon._apply_build_toggle），十字键四向全部让给工具选择。
     # 物品工具栏：E 旋转物体 / 旋转印花、F 找角度回到物体、R 回收物品。
     # 旋转印花改为「长按↑」——与工具 1（短按↑）共用同键，short/long 两用由
     # ChordResolver 的 long_keys 机制区分；回收物品改到 X/□。
     ActionSpec("build_rotate", "旋转物体 / 旋转印花（长按↑）", "build", "E", "E", "long", ""),
     ActionSpec("build_focus", "找角度回到物体", "build", "F", "F", "tap", ""),
     ActionSpec("build_reclaim", "回收物品 / 捡取掉落物", "build", "R", "R", "tap", ""),
-    # 三组工具（道路/印花、河流、山体）统一用十字键点按 ↑=1 / ↓=2 / →=3，
-    # 靠点按 RB 循环切换的 build_tool_group 决定当前激活哪一组（见 effective_bindings）。
-    # output 都是游戏内的 1/2/3——游戏按当前所选工具解释。
+    # 三组工具（道路/印花、河流、山体）统一用十字键四个方向点按选工具：
+    # ↑=1 / ↓=2 / ←=3 / →=4，靠点按 RB 循环切换的 build_tool_group 决定当前激活
+    # 哪一组（见 effective_bindings）。output 就是游戏内的 1/2/3/4，游戏按当前
+    # 所选工具解释。
     ActionSpec("build_tool_1", "工具 1（铺路 / 布置 / 加高）", "build", "1", "1", "tap", ""),
     ActionSpec("build_tool_2", "工具 2（清除 / 删除 / 降低）", "build", "2", "2", "tap", ""),
     ActionSpec("build_tool_3", "工具 3（修整边缘）", "build", "3", "3", "tap", ""),
@@ -153,12 +152,18 @@ ACTION_CATALOG: tuple[ActionSpec, ...] = (
     ActionSpec("build_river_1", "河流·布置（池塘 / 河流）", "build", "1", "1", "tap", ""),
     ActionSpec("build_river_2", "河流·删除（移除水体）", "build", "2", "2", "tap", ""),
     ActionSpec("build_river_3", "河流·修整边缘", "build", "3", "3", "tap", ""),
+    ActionSpec("build_river_4", "河流·工具 4", "build", "4", "4", "tap", ""),
     ActionSpec("build_hill_1", "山体·布置（加高地形）", "build", "1", "1", "tap", ""),
     ActionSpec("build_hill_2", "山体·删除（降低地形）", "build", "2", "2", "tap", ""),
     ActionSpec("build_hill_3", "山体·修整边缘", "build", "3", "3", "tap", ""),
+    ActionSpec("build_hill_4", "山体·工具 4", "build", "4", "4", "tap", ""),
     # 点按 RB 循环工具组（道路/印花 → 河流 → 山体），松开帧触发，仅切换手柄侧上下文状态，
     # output 为空不发键；作为 r1 修饰键的短按，与 RB+LT/RB+RT 组合键由 _modifier_used 隔离。
     ActionSpec("build_tool_cycle", "切换工具组（点按 RB）", "build", "", "", "tap", ""),
+    # 星球建设里「按住鼠标右键 + 推右摇杆」是拖拽转视角。普通层的 sprint 是 tap，
+    # 只能发一次右键点击（旋转印花够用），无法持续按住，所以建造层单独给一个 hold：
+    # 轻点一下 = 按下+松开 = 一次右键点击（旋转印花）；按住 = 持续拖拽（转视角）。
+    ActionSpec("build_view", "旋转视角（按住右键）", "build", "mouse_right", "鼠标右键", "hold", ""),
     # 撤销 / 重做：游戏内为 Ctrl+Z / Ctrl+Shift+Z，output 用 '+' 分隔，
     # sink.resolve_output_vks() 会同时按住并释放整组键。
     ActionSpec("build_undo", "撤销（RB+LT）", "build", "LCTRL+Z", "Ctrl+Z", "tap", ""),
@@ -174,25 +179,32 @@ DEFAULT_BINDINGS: dict[str, str] = {spec.id: spec.default_chord for spec in ACTI
 # 建造专属键只在建造模式生效。空串表示在建造模式屏蔽该动作——因为十字键的
 # 上/下/右/左与面键在建造模式下被工具/旋转/回收占用，需让普通动作让位。
 DEFAULT_BUILD_OVERRIDES: dict[str, str] = {
-    "build_toggle": "dpad_left",     # 长按← 退出建造（普通方案里已绑定，这里确保不被改键弄丢）
     "build_rotate": "dpad_up",       # 长按↑ → E 旋转物体 / 旋转印花（短按↑仍是工具 1）
     "build_focus": "north",          # Y/△ → F 找角度回到物体
     "build_reclaim": "west",         # X/□ → R 回收物品 / 捡取掉落物
-    # 三组工具统一十字键点按 ↑=1 / ↓=2 / →=3，靠 build_tool_group 只激活当前组。
+    # 三组工具统一用十字键四向点按：↑=1 / ↓=2 / ←=3 / →=4，靠 build_tool_group
+    # 只激活当前组。
     "build_tool_1": "dpad_up",       # ↑ → 1 铺路 / 布置 / 加高
     "build_tool_2": "dpad_down",     # ↓ → 2 清除 / 删除 / 降低
-    "build_tool_3": "dpad_right",    # → → 3 修整边缘
-    "build_tool_4": "l1+dpad_up",    # LB+↑ → 4 移动物品（仅道路/印花组）
+    "build_tool_3": "dpad_left",     # ← → 3 修整边缘
+    "build_tool_4": "dpad_right",    # → → 4 移动物品
     "build_river_1": "dpad_up",      # ↑ → 河流布置 1
     "build_river_2": "dpad_down",    # ↓ → 河流删除 2
-    "build_river_3": "dpad_right",   # → → 河流修整 3
+    "build_river_3": "dpad_left",    # ← → 河流修整 3
+    "build_river_4": "dpad_right",   # → → 河流工具 4
     "build_hill_1": "dpad_up",       # ↑ → 山体加高 1
     "build_hill_2": "dpad_down",     # ↓ → 山体降低 2
-    "build_hill_3": "dpad_right",    # → → 山体修整 3
+    "build_hill_3": "dpad_left",     # ← → 山体修整 3
+    "build_hill_4": "dpad_right",    # → → 山体工具 4
     # RB 上的三个语义：点按=切工具组、RB+LT=撤销、RB+RT=重做。
     "build_tool_cycle": "r1",        # 点按 RB 循环工具组
     "build_undo": "r1+l2",           # RB+LT → Ctrl+Z
     "build_redo": "r1+r2",           # RB+RT → Ctrl+Shift+Z
+    # LB 在建造层改为「按住右键」：轻点一下仍是旋转印花所需的右键点击，
+    # 按住则是拖拽转视角。普通层的 sprint（右键点按）在这里让位，避免同帧
+    # 既发一次点击又按住不放。
+    "build_view": "l1",
+    "sprint": "",
     # 滚轮在建造模式恢复：RB+↑ 上滚（推拉拉近）、RB+↓ 下滚（推拉拉远）。
     "wheel_up": "r1+dpad_up",
     "wheel_down": "r1+dpad_down",
@@ -220,8 +232,8 @@ DEFAULT_BUILD_OVERRIDES: dict[str, str] = {
 # 0=道路/印花、1=河流、2=山体。effective_bindings 据此只激活当前组。
 BUILD_TOOL_GROUPS: tuple[tuple[str, ...], ...] = (
     ("build_tool_1", "build_tool_2", "build_tool_3", "build_tool_4"),
-    ("build_river_1", "build_river_2", "build_river_3"),
-    ("build_hill_1", "build_hill_2", "build_hill_3"),
+    ("build_river_1", "build_river_2", "build_river_3", "build_river_4"),
+    ("build_hill_1", "build_hill_2", "build_hill_3", "build_hill_4"),
 )
 
 # DualSense 触控板四向滑动默认绑定（对马岛之魂式快捷手势）

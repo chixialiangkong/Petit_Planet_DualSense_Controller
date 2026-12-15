@@ -244,14 +244,14 @@ class NativeHidParserTests(unittest.TestCase):
 
 class BindingsAndChordTests(unittest.TestCase):
     def test_all_petit_planet_actions_have_defaults(self):
-        # 常规动作 31 项（含新增场景按钮）+ 建造模式专属动作 17 项，共 48。
-        self.assertEqual(len(ACTION_CATALOG), 48)
+        # 常规动作 31 项（含新增场景按钮）+ 建造模式专属动作 19 项，共 50。
+        self.assertEqual(len(ACTION_CATALOG), 50)
         # 常规动作默认都有绑定；close_ui 改为独立可绑定动作，默认不占用 B；
-        # 建造动作的默认键位在 build_overrides 覆盖层，除 build_toggle 外默认留空。
+        # 建造动作的默认键位在 build_overrides 覆盖层，默认全部留空。
         for spec in ACTION_CATALOG:
             if spec.id == "close_ui":
                 continue
-            if spec.group == "build" and spec.id != "build_toggle":
+            if spec.group == "build":
                 continue
             self.assertTrue(DEFAULT_BINDINGS[spec.id])
         for action_id in ("activity_center", "star_sea", "planet_build", "precision_plant"):
@@ -265,11 +265,11 @@ class BindingsAndChordTests(unittest.TestCase):
         for action_id in DEFAULT_BUILD_OVERRIDES:
             self.assertIn(action_id, ACTIONS_BY_ID)
         build_ids = [a.id for a in ACTION_CATALOG if a.group == "build"]
-        self.assertEqual(len(build_ids), 17)
+        self.assertEqual(len(build_ids), 19)
         for action_id in ("build_rotate", "build_focus", "build_reclaim",
                           "build_tool_1", "build_tool_2", "build_tool_3", "build_tool_4",
-                          "build_river_1", "build_river_2", "build_river_3",
-                          "build_hill_1", "build_hill_2", "build_hill_3",
+                          "build_river_1", "build_river_2", "build_river_3", "build_river_4",
+                          "build_hill_1", "build_hill_2", "build_hill_3", "build_hill_4",
                           "build_tool_cycle", "build_undo", "build_redo"):
             self.assertIn(action_id, DEFAULT_BUILD_OVERRIDES)
         # 让位键：普通功能在建造模式屏蔽（滚轮已恢复，不在让位列表）。
@@ -312,29 +312,31 @@ class BindingsAndChordTests(unittest.TestCase):
         self.assertEqual(resolve_output_vks("LCTRL+SHIFT+Z"),
                          (VK["LCTRL"], VK["SHIFT"], VK["Z"]))
 
-    def test_build_toggle_long_press_and_override_inheritance(self):
-        # 普通模式短按←=种植（松开帧触发）、长按←=build_toggle；回收已改到 X/□=west。
-        from gamepad.bindings import LONG_PRESS_SECONDS
+    def test_build_toggle_removed_and_dpad_left_is_tool_3(self):
+        # 建造层不再有手动切换动作：进层由 Y→K、出层由长按 B→Esc 驱动。
+        # 十字键四向全部给工具：↑=1 ↓=2 ←=3 →=4。
+        from gamepad.bindings import ACTIONS_BY_ID
+        self.assertNotIn("build_toggle", ACTIONS_BY_ID)
         store = BindingStore(path=None)
         normal = store.effective_bindings(False)
         build = store.effective_bindings(True)
         self.assertEqual(normal["precision_plant"], "dpad_left")
+        self.assertEqual(build["precision_plant"], "")  # 让位给工具 3
         self.assertEqual(build["build_reclaim"], "west")
-        self.assertEqual(build["precision_plant"], "")  # precision_plant 让位
+        self.assertEqual(build["build_tool_1"], "dpad_up")
+        self.assertEqual(build["build_tool_2"], "dpad_down")
+        self.assertEqual(build["build_tool_3"], "dpad_left")
+        self.assertEqual(build["build_tool_4"], "dpad_right")
 
+        # 普通层短按 ← 仍是精准种植（该键已无长按动作，按下即触发）
         r1 = ChordResolver()
-        r1.step(frozenset({Button.DPAD_LEFT}), normal, now=0.0)
-        rel = r1.step(frozenset(), normal, now=0.1)
-        self.assertIn("precision_plant", rel.tapped_actions)
+        f1 = r1.step(frozenset({Button.DPAD_LEFT}), normal, now=0.0)
+        self.assertIn("precision_plant", f1.tapped_actions)
 
+        # 建造层短按 ← 发工具 3，且不会触发任何"切换层"动作
         r2 = ChordResolver()
-        r2.step(frozenset({Button.DPAD_LEFT}), normal, now=1.0)
-        held = r2.step(frozenset({Button.DPAD_LEFT}), normal, now=1.0 + LONG_PRESS_SECONDS + 0.01)
-        self.assertIn("build_toggle", held.held_actions)
-
-        r3 = ChordResolver()
-        f = r3.step(frozenset({Button.WEST}), build, now=2.0)
-        self.assertIn("build_reclaim", f.tapped_actions)
+        f = r2.step(frozenset({Button.DPAD_LEFT}), build, now=1.0)
+        self.assertIn("build_tool_3", f.tapped_actions | f.held_actions)
         self.assertNotIn("precision_plant", f.tapped_actions)
 
     def test_build_tool_groups_share_dpad_and_only_active_group_resolves(self):
@@ -3089,12 +3091,11 @@ class SupplementSevenActionsTests(unittest.TestCase):
 
     def test_dpad_left_is_precision_plant_and_dpad_down_is_meal(self):
         # T 移到 ←；↓ 绑回 Z(hold)，短按/长按由游戏区分餐食与背包加餐。
-        # ← 现在与长按 build_toggle 共用，短按改为松开帧触发（与十字键↑同理）。
+        # ← 在普通层没有长按动作了，按下即触发精准种植。
         self.assertEqual(DEFAULT_BINDINGS["precision_plant"], "dpad_left")
         self.assertEqual(DEFAULT_BINDINGS["meal"], "dpad_down")
         resolver = ChordResolver()
-        resolver.step(frozenset({Button.DPAD_LEFT}), DEFAULT_BINDINGS, now=0.0)
-        f = resolver.step(frozenset(), DEFAULT_BINDINGS, now=0.1)
+        f = resolver.step(frozenset({Button.DPAD_LEFT}), DEFAULT_BINDINGS, now=0.0)
         self.assertIn("precision_plant", f.tapped_actions)
         self.assertNotIn("emote", f.held_actions)
         resolver.step(frozenset(), DEFAULT_BINDINGS)
