@@ -36,7 +36,17 @@ def main() -> None:
     missing = required_assets - {name.replace("\\", "/") for name in archive.toc}
     if missing:
         parser.error(f"missing workbench assets: {', '.join(sorted(missing))}")
+    toc_lower = [name.replace("\\", "/").lower() for name in archive.toc]
+    leaked = [
+        name for name in toc_lower
+        if any(bad in name for bad in ("settings.json", "verified.txt", "unlabelled/", "haptics.json", ".wav", ".pcm"))
+    ]
+    if leaked:
+        parser.error(f"developer personal files leaked into EXE: {', '.join(sorted(leaked))}")
     pyz = archive.open_embedded_archive("PYZ.pyz")
+    for required_mod in ("gamepad.feedback_fallback", "gamepad.feedback_diag", "gamepad.feedback_service"):
+        if required_mod not in pyz.toc:
+            parser.error(f"missing required module in PYZ: {required_mod}")
     code = pyz.extract("gamepad.menu_navigation")
     if code is None:
         parser.error("the menu navigation module is missing")

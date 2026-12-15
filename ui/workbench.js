@@ -1059,8 +1059,8 @@ function renderDeviceList(devices, activeId){
 function zeroFrameHint(device, state){
   const usb = device.usb_id || "";
   const rid = state.last_report_id || "";
-  if(/^057E:20/i.test(usb) && usb.toUpperCase() !== "057E:2009"){
-    return "Switch 2 Pro 使用私有协议，Windows 原生 HID 读不到输入。请通过 Steam（启用 Switch Pro 支持）或厂商驱动接入，或在左侧切换到 XInput / DirectInput 通道。";
+  if(usb.toUpperCase() === "057E:2069"){
+    return "Switch 2 Pro 目前支持实验性 USB 直连。请使用数据线，关闭占用手柄的其他程序后重新插拔。若 WinUSB 初始化失败，也可选用已映射的 XInput 设备。";
   }
   if((device.transport || "").indexOf("hid") === 0){
     const unsup = device.hid_unsupported || "";
@@ -1445,7 +1445,7 @@ async function triggerRumble(){
   const hint = document.getElementById("quickActionHint");
   const res = await workbenchApi.post("/api/rumble", {strength: 0.45, duration: 0.22});
   if(res){
-    if(res.ok){ hint.textContent = "已触发震动"; return; }
+    if(res.ok){ hint.textContent = "已提交震动测试，请检查手柄响应"; return; }
     hint.textContent = res.error || (res.blocked ? "震动已被触觉设置禁止" : "请先连接支持震动的实体手柄");
     return;
   }

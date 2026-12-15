@@ -332,8 +332,11 @@ class _Handler(BaseHTTPRequestHandler):
             if not service:
                 self._json({"error": "反馈服务未就绪"}, 503)
                 return
+            op = path[14:]
+            if op == "diagnose":
+                payload = dict(payload, daemon=self.hub.snapshot())
             try:
-                self._json(service.command(path[14:], payload))
+                self._json(service.command(op, payload))
             except (ValueError, TypeError, KeyError, OverflowError, OSError) as exc:
                 self._json({"ok": False, "error": str(exc)}, 400)
             return

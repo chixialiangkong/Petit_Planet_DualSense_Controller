@@ -257,6 +257,57 @@
 #feedback .fb-controls :is(input,select):disabled{cursor:not-allowed;opacity:.46}
 #feedback .fb-controls :focus-visible{outline:2px solid var(--sky-strong);outline-offset:3px}
 
+/* V2.0.2 首次引导、实时状态看板与一键诊断 */
+#feedback .fb-onboarding,#feedback .fb-alert-card{
+  display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+  margin-bottom:14px;border-radius:16px;padding:14px 18px;
+}
+#feedback .fb-onboarding{background:var(--sky-soft);border:1px solid var(--line-2)}
+#feedback .fb-onboarding strong{display:block;font-size:13.5px;color:var(--sky-deep);margin-bottom:4px}
+#feedback .fb-onboarding p{margin:0;color:var(--ink-2)}
+#feedback .fb-alert-card{background:var(--danger-bg);border:1px solid var(--danger-line)}
+#feedback .fb-alert-card strong{display:block;font-size:13.5px;color:var(--danger);margin-bottom:4px}
+#feedback .fb-alert-card p{margin:0;color:var(--ink-2)}
+
+#feedback .fb-live-card{margin-bottom:16px}
+#feedback .fb-live-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+#feedback .fb-live-head h2{margin:0}
+#feedback .fb-live-grid{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));
+  gap:8px 14px;padding:10px 12px;border-radius:12px;background:var(--bg);border:1px solid var(--line);
+}
+#feedback .fb-kv{display:flex;flex-direction:column;gap:2px;min-width:0}
+#feedback .fb-kv span{font-size:11.5px;color:var(--ink-3)}
+#feedback .fb-kv b{font-size:12.5px;font-weight:650;color:var(--ink);overflow-wrap:anywhere}
+#feedback .fb-cap-hint{
+  margin:10px 0 0;padding:8px 12px;border-radius:10px;
+  background:var(--warn-bg);border:1px solid var(--warn-line);color:var(--warn);font-weight:550;
+}
+#feedback .fb-diag-box{margin-top:12px}
+#feedback .fb-diag-empty{margin:0;color:var(--ink-3)}
+#feedback .fb-diag-result{display:flex;flex-direction:column;gap:10px}
+#feedback .fb-diag-summary{
+  padding:10px 12px;border-radius:10px;font-size:13px;font-weight:650;
+}
+#feedback .fb-diag-summary.is-ok{background:var(--ok-bg);border:1px solid #B7E4CA;color:var(--ok)}
+#feedback .fb-diag-summary.is-warn{background:var(--warn-bg);border:1px solid var(--warn-line);color:var(--warn)}
+#feedback .fb-diag-list{padding:9px 12px;border-radius:10px;background:var(--bg);border:1px solid var(--line)}
+#feedback .fb-diag-list h4{margin:0 0 6px;font-size:12.5px;color:var(--ink)}
+#feedback .fb-diag-list ul{margin:0;padding-left:18px;font-size:12.5px;color:var(--ink-2);line-height:1.6}
+#feedback .fb-diag-list.is-danger{background:var(--danger-bg);border-color:var(--danger-line)}
+#feedback .fb-diag-list.is-danger h4{color:var(--danger)}
+#feedback .fb-diag-list.is-ok{background:var(--ok-bg);border-color:#B7E4CA}
+#feedback .fb-diag-list.is-ok h4{color:var(--ok)}
+#feedback .fb-diag-list.is-warn{background:var(--warn-bg);border-color:var(--warn-line)}
+#feedback .fb-diag-list.is-warn h4{color:var(--warn)}
+#feedback .fb-diag-checks{display:flex;flex-direction:column;gap:6px;padding-top:8px}
+#feedback .fb-diag-row{
+  display:grid;grid-template-columns:56px 156px minmax(0,1fr);align-items:center;gap:8px;
+  font-size:12px;color:var(--ink-2);padding:4px 0;border-top:1px solid var(--line);
+}
+#feedback .fb-diag-row:first-child{border-top:none}
+#feedback .fb-diag-row b{color:var(--ink);font-weight:650}
+
 @media (max-width:1040px){
   #shell.feedback-open{display:flex;flex-direction:column;overflow:auto}
   #feedback{overflow:visible}
