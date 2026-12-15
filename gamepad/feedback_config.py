@@ -12,12 +12,17 @@ import threading
 import wave
 
 from .feedback_audio import ROOT
+from .feedback_device import DEFAULT_XINPUT_START
 from .storage_paths import user_data_dir
 
+CONFIG_VERSION = 2
+SUPPORTED_VERSIONS = (1, 2)
+MODES = ("smart", "audio", "controller", "event", "mixed")
 TRACKS = ("Movement", "Interaction", "Impact", "Environment", "Interface", "Trigger")
 WAVES = ("sine", "pulse", "noise", "sweep", "wav")
 TRIGGERS = ("off", "fixed", "segmented", "ramp", "dynamic", "vibration")
 LIMITS = {
+    "xinputStart": (0, .40),
     "gain": (0, 1), "left": (0, 1), "right": (0, 1), "sustain": (0, 1),
     "priority": (0, 100), "cooldown": (50, 10000), "hz": (25, 320), "endHz": (25, 320),
     "ms": (30, 3000), "attack": (0, 1000), "decay": (0, 1000), "release": (5, 1000),
@@ -61,8 +66,10 @@ def defaults():
         raise ValueError("触觉素材库缺失")
     tune_stock_effects(effects, {})
     trigger = dict(mode="fixed", force=2, start=2, end=8, frequency=35)
-    return dict(version=1, tuning=2, enabled=False, gain=.48, mode="audio", pause=True, triggers=False,
-                grips=True, jump=True,
+    return dict(version=CONFIG_VERSION, tuning=2, enabled=True, gain=.48, mode="smart",
+                autoRecover=True, allowFallback=True, fallbackMenuConfirm=False, firstRunNotice=True,
+                pause=True, triggers=False, grips=True, jump=True,
+                xinputStart=DEFAULT_XINPUT_START, xinputCurve="auto",
                 outputs={key: dict(enabled=True, gain=1.) for key in ("left", "right", "l2", "r2")},
                 tracks={name: dict(enabled=True, gain=.8, priority=50) for name in TRACKS},
                 dsp=dict(highPass=32, lowPass=210, gate=.00065, threshold=.1, boost=4, background=.022, stepGate=150),
@@ -104,10 +111,14 @@ def merge(cfg, patch):
         elif k in LIMITS:
             lo, hi = LIMITS[k]
             valid = (type(v) in (float, int) and lo <= v <= hi and
-                     (k in ("gain", "left", "right", "sustain", "gate", "threshold", "boost", "background")
+                     (k in ("gain", "left", "right", "sustain", "gate", "threshold", "boost", "background", "xinputStart")
                       or type(v) is int))
+        elif k == "xinputCurve":
+            valid = v in ("auto", "linear", "boost")
+        elif k == "version" and "effects" in cfg:
+            valid = type(v) is int and v in SUPPORTED_VERSIONS
         elif k == "mode":
-            valid = v in (TRIGGERS if "force" in cfg else ("audio", "event", "mixed"))
+            valid = v in (TRIGGERS if "force" in cfg else MODES)
         elif k == "wave":
             valid = v in WAVES
         elif k == "wav":
@@ -162,6 +173,11 @@ def atomic(path, data):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         tmp = Path(f.name)
         f.write(data)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
     try:
         os.replace(tmp, path)
     finally:
@@ -176,15 +192,35 @@ class Presets:
         self.error = ""
         self.config = defaults()
         self.samples = {}
+        self.is_first_run = not self.file.exists()
+        self.migrated_from = None
+        self.backup_path = ""
         marker = self.root / "verified.txt"
         self.verified = marker.read_text().strip() if marker.exists() else ""
         if self.file.exists():
             try:
-                raw = json.loads(self.file.read_text(encoding="utf8"))
-                if raw.get("version", 1) != 1:
+                original = self.file.read_bytes()
+                raw = json.loads(original.decode("utf8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("配置格式无效")
+                raw_version = raw.get("version", 1)
+                if type(raw_version) is not int or raw_version not in SUPPORTED_VERSIONS:
                     raise ValueError("暂不支持此配置版本")
+                if raw_version < CONFIG_VERSION:
+                    self.migrated_from = raw_version
+                    v2_backup = self.root / "settings.before-v2.0.2.json"
+                    if not v2_backup.exists():
+                        try:
+                            atomic(v2_backup, original)
+                        except OSError:
+                            pass
+                    if v2_backup.exists():
+                        self.backup_path = str(v2_backup)
                 if "tuning" not in raw:
                     tune_stock_effects(raw.get("effects", {}), raw.get("tracks", {}))
+                # Existing saved configs should not be treated as first-run popups.
+                raw.setdefault("firstRunNotice", False)
+                raw["version"] = CONFIG_VERSION
                 self.update(raw, persist=False)
             except (OSError, ValueError, TypeError, AttributeError) as exc:
                 self.error = str(exc)
@@ -204,6 +240,7 @@ class Presets:
             if self.error and not reset:
                 raise ValueError("旧配置读取失败，请先备份并恢复默认设置")
             cfg = merge(defaults() if reset else deepcopy(self.config), patch)
+            cfg["version"] = CONFIG_VERSION
             samples = {}
             for effect in cfg["effects"].values():
                 if effect["wave"] == "wav":
@@ -216,18 +253,35 @@ class Presets:
                     samples[key] = raw
             if persist:
                 if self.error and self.file.exists():
-                    atomic(self.root / "settings.backup.json", self.file.read_bytes())
+                    corrupt_backup = self.root / "settings.backup.json"
+                    atomic(corrupt_backup, self.file.read_bytes())
+                    self.backup_path = str(corrupt_backup)
                 elif self.file.exists():
                     backup = self.root / "settings.before-controls.json"
                     tuning_backup = self.root / "settings.before-tuning.json"
-                    if not backup.exists() or not tuning_backup.exists():
+                    v2_backup = self.root / "settings.before-v2.0.2.json"
+                    if not backup.exists() or not tuning_backup.exists() or not v2_backup.exists():
                         original = self.file.read_bytes()
-                        saved = json.loads(original)
-                        if "outputs" not in saved and not backup.exists():
-                            atomic(backup, original)
-                        if "tuning" not in saved and not tuning_backup.exists():
-                            atomic(tuning_backup, original)
-                atomic(self.file, json.dumps(cfg, ensure_ascii=False, indent=2).encode())
+                        try:
+                            saved = json.loads(original)
+                        except (ValueError, UnicodeDecodeError):
+                            saved = {}
+                        if isinstance(saved, dict):
+                            if "outputs" not in saved and not backup.exists():
+                                atomic(backup, original)
+                            if "tuning" not in saved and not tuning_backup.exists():
+                                atomic(tuning_backup, original)
+                            if saved.get("version", 1) < CONFIG_VERSION and not v2_backup.exists():
+                                atomic(v2_backup, original)
+                                self.backup_path = str(v2_backup)
+                # 保持默认起振值时，旧版仍能读取新版保存的设置。
+                saved_cfg = dict(cfg)
+                if saved_cfg["xinputStart"] == DEFAULT_XINPUT_START:
+                    del saved_cfg["xinputStart"]
+                if saved_cfg["xinputCurve"] == "auto":
+                    del saved_cfg["xinputCurve"]
+                atomic(self.file, json.dumps(saved_cfg, ensure_ascii=False, indent=2).encode())
+                self.is_first_run = False
             self.samples = samples
             self.config = cfg
             self.error = ""

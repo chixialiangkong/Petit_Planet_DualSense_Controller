@@ -23,7 +23,9 @@ class ConfigTests(unittest.TestCase):
             store = Presets(root)
             store.update({"effects": {"TreeChop": {"hz": 135}}})
             self.assertEqual(Presets(root).config["effects"]["TreeChop"]["hz"], 135)
-            self.assertFalse(store.config["enabled"])
+            self.assertTrue(store.config["enabled"])
+            self.assertEqual(store.config["mode"], "smart")
+            self.assertFalse(store.config["triggers"])
             self.assertEqual(old.read_text(), '{"enabled":true}')
             store.file.write_text('{"version":42}')
             with self.assertRaises(ValueError):
