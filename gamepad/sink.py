@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import sys
+import threading
 import time
 from ctypes import wintypes
 
@@ -241,7 +243,31 @@ def _user32():
     return dll
 
 
+def _kernel32():
+    if sys.platform != "win32":
+        return None
+    dll = ctypes.WinDLL("kernel32", use_last_error=True)
+    dll.OpenProcess.restype = wintypes.HANDLE
+    dll.GetCurrentThread.restype = ctypes.c_void_p
+    dll.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    return dll
+
+
+def _advapi32():
+    if sys.platform != "win32":
+        return None
+    return ctypes.WinDLL("advapi32", use_last_error=True)
+
+
 USER32 = _user32()
+KERNEL32 = _kernel32()
+ADVAPI32 = _advapi32()
+
+_FG_FAST_TTL_SECONDS = 0.50
+LOOK_PACER_HZ = 500.0
+LOOK_PACER_INTERVAL = 1.0 / LOOK_PACER_HZ
+LOOK_PACER_WATCHDOG_SECONDS = 0.045
+LOOK_PACER_GLIDE_TAU = 0.006
 
 _DPI_AWARENESS_READY = False
 
@@ -331,56 +357,51 @@ def _window_title(hwnd: int) -> str:
 
 
 def _window_process_exe(hwnd: int) -> str:
-    if USER32 is None or not hwnd or sys.platform != "win32":
+    if USER32 is None or KERNEL32 is None or not hwnd or sys.platform != "win32":
         return ""
     pid = wintypes.DWORD(0)
     USER32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
     if not pid.value:
         return ""
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    proc = KERNEL32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
     if not proc:
         return ""
     try:
         buf = ctypes.create_unicode_buffer(512)
         size = wintypes.DWORD(len(buf))
-        if kernel32.QueryFullProcessImageNameW(proc, 0, buf, ctypes.byref(size)):
+        if KERNEL32.QueryFullProcessImageNameW(proc, 0, buf, ctypes.byref(size)):
             return os.path.basename(buf.value[: size.value]).lower()
         return ""
     finally:
-        kernel32.CloseHandle(proc)
+        KERNEL32.CloseHandle(proc)
 
 
 def is_window_elevated(hwnd: int) -> bool:
-    if USER32 is None or not hwnd or sys.platform != "win32":
+    if USER32 is None or KERNEL32 is None or ADVAPI32 is None or not hwnd or sys.platform != "win32":
         return False
     pid = wintypes.DWORD(0)
     USER32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
     if not pid.value:
         return False
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    proc = KERNEL32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
     if not proc:
         return not is_admin()
     try:
         token = wintypes.HANDLE()
-        if not advapi32.OpenProcessToken(proc, TOKEN_QUERY, ctypes.byref(token)):
+        if not ADVAPI32.OpenProcessToken(proc, TOKEN_QUERY, ctypes.byref(token)):
             return not is_admin()
         try:
             elev = TOKEN_ELEVATION()
             ret_len = wintypes.DWORD(0)
-            ok = advapi32.GetTokenInformation(
+            ok = ADVAPI32.GetTokenInformation(
                 token, TOKEN_ELEVATION_CLASS, ctypes.byref(elev),
                 ctypes.sizeof(elev), ctypes.byref(ret_len),
             )
             return bool(ok and elev.TokenIsElevated)
         finally:
-            kernel32.CloseHandle(token)
+            KERNEL32.CloseHandle(token)
     finally:
-        kernel32.CloseHandle(proc)
+        KERNEL32.CloseHandle(proc)
 
 
 def _window_class(hwnd: int) -> str:
@@ -444,15 +465,17 @@ def _matches_game(hwnd: int) -> bool:
 def _cached_window_valid(hwnd: int) -> bool:
     """复核缓存的游戏窗口是否仍可信任。
 
-    缓存窗口此前已经过强判据确认。反作弊间歇拒绝时 exe/标题读不到 → 继续信任，
-    避免映射抖动；但只要读到明确「非游戏」的进程名且标题也不命中，就判定句柄
-    已被复用 / 游戏已退出，令缓存失效，防止误投递。
+    缓存窗口此前已经过强判据确认。先做无消息阻塞的进程名核验；一旦进程名已确认是
+    游戏本体即直接放行，不再向游戏窗口线程发 GetWindowTextW（避免 Unity 渲染繁忙时
+    跨进程 WM_GETTEXT 阻塞输入线程）。仅当进程名读不到或非游戏时才查询窗口标题。
     """
     if not hwnd or not _window_alive(hwnd):
         return False
     exe = _window_process_exe(hwnd)
+    if _exe_matches_game(exe):
+        return True
     title = _window_title(hwnd)
-    if _exe_matches_game(exe) or _title_matches_game(title):
+    if _title_matches_game(title):
         return True
     # 读到明确「非游戏」的进程名或标题 → 句柄已被复用 / 游戏已退出，缓存失效。
     # 只有 exe 与标题都读不到（反作弊同时拒绝两类查询）时才沿用缓存，避免抖动。
@@ -513,16 +536,34 @@ def is_game_foreground() -> bool:
     return False
 
 
+_DEFAULT_IS_GAME_FOREGROUND = is_game_foreground
+
+
 def game_audio_pid(hwnd: int) -> int:
     if not hwnd or USER32 is None:
         return 0
     pid = wintypes.DWORD()
     USER32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
-    if _window_process_exe(hwnd) not in GAME_EXE_NAMES:
+    if not pid.value:
+        return 0
+    if not _exe_matches_game(_window_process_exe(hwnd)):
         return 0
     confirmed = wintypes.DWORD()
     USER32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(confirmed))
     return pid.value if confirmed.value == pid.value else 0
+
+
+def _game_pid_reason(hwnd: int, pid: int, elevated: bool, admin: bool) -> str:
+    if not hwnd:
+        return "no_window"
+    if pid:
+        return "ok"
+    exe = _window_process_exe(hwnd)
+    if not exe:
+        return "access_denied" if (elevated and not admin) else "exe_unreadable"
+    if not _exe_matches_game(exe):
+        return "exe_unverified"
+    return "pid_unstable"
 
 
 def game_status() -> dict:
@@ -542,6 +583,7 @@ def game_status() -> dict:
         return {
             "game_running": False,
             "game_pid": 0,
+            "game_pid_reason": "no_window",
             "game_hwnd": 0,
             "foreground": False,
             "game_title": "",
@@ -552,9 +594,11 @@ def game_status() -> dict:
         }
     fg = is_game_foreground()
     elevated = is_window_elevated(hwnd)
+    pid = game_audio_pid(hwnd)
     return {
         "game_running": True,
-        "game_pid": game_audio_pid(hwnd),
+        "game_pid": pid,
+        "game_pid_reason": _game_pid_reason(hwnd, pid, elevated, admin),
         "game_hwnd": int(hwnd),
         "foreground": fg,
         "game_title": _window_title(hwnd) or "PetitPlanet.exe",
@@ -752,6 +796,185 @@ class InputSink:
         self.last_send_ok = True
         self.last_error = 0
         self.on_synthetic_output = None
+        # 前台窗口 (hwnd, pid) 快速核验缓存，消除 120Hz 每帧 OpenProcess + GetWindowTextW 抖动
+        self._fg_ok_hwnd = 0
+        self._fg_ok_pid = 0
+        self._fg_ok_until = 0.0
+        # 500Hz 右摇杆微步插值投递器：消除 120Hz 发送率与 60/144/165/240Hz 游戏帧率的拍频断帧
+        self._pacer_stop = threading.Event()
+        self._pacer_wake = threading.Event()
+        self._pacer_thread: threading.Thread | None = None
+        self._pacer_target: tuple[float, float, float, bool] = (0.0, 0.0, 0.0, False)
+
+    @property
+    def pacer_active(self) -> bool:
+        return bool(
+            self._pacer_thread is not None
+            and self._pacer_thread.is_alive()
+            and not self._pacer_stop.is_set()
+        )
+
+    def start_look_pacer(self) -> None:
+        """启动 500Hz 右摇杆微步投递线程（真鼠标级回报密度，空闲时零 CPU 休眠）。"""
+        if self.pacer_active:
+            return
+        self._pacer_stop.clear()
+        self._pacer_wake.clear()
+        self._pacer_target = (0.0, 0.0, 0.0, False)
+        self._pacer_thread = threading.Thread(
+            target=self._look_pacer_loop,
+            name="petitpad-look-pacer",
+            daemon=True,
+        )
+        self._pacer_thread.start()
+
+    def stop_look_pacer(self) -> None:
+        """安全停止 500Hz 右摇杆微步投递线程。"""
+        self._pacer_target = (0.0, 0.0, 0.0, False)
+        self._pacer_stop.set()
+        self._pacer_wake.set()
+        thread = self._pacer_thread
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=0.5)
+        self._pacer_thread = None
+
+    def set_look_velocity(
+        self, vx: float, vy: float, *, allow_any_window: bool = False
+    ) -> None:
+        """更新右摇杆目标角速度（像素/秒），带 45ms 看门狗过期保护。"""
+        if vx == 0.0 and vy == 0.0:
+            self._pacer_target = (0.0, 0.0, 0.0, False)
+            return
+        prev_vx, prev_vy, _, _ = self._pacer_target
+        self._pacer_target = (
+            float(vx),
+            float(vy),
+            time.perf_counter() + LOOK_PACER_WATCHDOG_SECONDS,
+            bool(allow_any_window),
+        )
+        if prev_vx == 0.0 and prev_vy == 0.0:
+            self._pacer_wake.set()
+
+    def _look_pacer_loop(self) -> None:
+        if KERNEL32 is not None:
+            try:
+                KERNEL32.SetThreadPriority(KERNEL32.GetCurrentThread(), 2)  # THREAD_PRIORITY_HIGHEST
+            except OSError:
+                pass
+        cur_vx = 0.0
+        cur_vy = 0.0
+        carry_x = 0.0
+        carry_y = 0.0
+        last_dx = 0.0
+        last_dy = 0.0
+        phase = 0.0
+        last_t = 0.0
+        deadline = time.perf_counter()
+        while not self._pacer_stop.is_set():
+            tvx, tvy, expires, any_win = self._pacer_target
+            now = time.perf_counter()
+            if now >= expires:
+                tvx = 0.0
+                tvy = 0.0
+            if tvx == 0.0 and tvy == 0.0:
+                cur_vx = 0.0
+                cur_vy = 0.0
+                last_t = 0.0
+                self._pacer_wake.wait(0.05)
+                self._pacer_wake.clear()
+                deadline = time.perf_counter()
+                continue
+            # 正在执行右上角场景按钮绝对坐标点击时暂不叠加相对位移，防止偏移点击落点
+            if self._context_click_target is not None or self._context_alt_job is not None:
+                last_t = now
+                time.sleep(LOOK_PACER_INTERVAL)
+                deadline = time.perf_counter()
+                continue
+            if not any_win and USER32 is not None:
+                fg = int(USER32.GetForegroundWindow() or 0)
+                ok_hwnd = self._fg_ok_hwnd or int(_game_hwnd_cache or 0)
+                if not fg or (ok_hwnd and fg != ok_hwnd):
+                    cur_vx = 0.0
+                    cur_vy = 0.0
+                    carry_x = 0.0
+                    carry_y = 0.0
+                    last_t = 0.0
+                    time.sleep(LOOK_PACER_INTERVAL)
+                    deadline = time.perf_counter()
+                    continue
+
+            sub_dt = (
+                LOOK_PACER_INTERVAL
+                if last_t <= 0.0
+                else min(0.010, max(0.0002, now - last_t))
+            )
+            last_t = now
+            if cur_vx == 0.0 and cur_vy == 0.0:
+                cur_vx = tvx
+                cur_vy = tvy
+            else:
+                alpha = 1.0 - math.exp(-sub_dt / LOOK_PACER_GLIDE_TAU)
+                cur_vx += (tvx - cur_vx) * alpha
+                cur_vy += (tvy - cur_vy) * alpha
+
+            step_x = cur_vx * sub_dt
+            step_y = cur_vy * sub_dt
+            if abs(carry_x) < 1.0 and last_dx * step_x < 0.0:
+                carry_x = 0.0
+            if abs(carry_y) < 1.0 and last_dy * step_y < 0.0:
+                carry_y = 0.0
+            last_dx = step_x
+            last_dy = step_y
+            carry_x += step_x
+            carry_y += step_y
+            phase = (phase + _DITHER_STEP) % 1.0
+            dx = _quantize_axis(carry_x, step_x, phase)
+            dy = _quantize_axis(carry_y, step_y, (phase + 0.5) % 1.0)
+            if dx or dy:
+                carry_x -= dx
+                carry_y -= dy
+                self._move(dx, dy)
+
+            deadline += LOOK_PACER_INTERVAL
+            after = time.perf_counter()
+            if after - deadline > LOOK_PACER_INTERVAL * 2.0:
+                deadline = after
+            rem = deadline - after
+            if rem > 0.0002:
+                time.sleep(rem)
+
+    def _is_target_foreground(self, ts: float) -> bool:
+        """热路径前台校验：同一 (hwnd, pid) 在 500ms 内免重复 OpenProcess/GetWindowTextW。"""
+        if is_game_foreground is not _DEFAULT_IS_GAME_FOREGROUND or USER32 is None:
+            return is_game_foreground()
+        fg = int(USER32.GetForegroundWindow() or 0)
+        if not fg:
+            self._fg_ok_hwnd = 0
+            self._fg_ok_pid = 0
+            return False
+        pid = wintypes.DWORD(0)
+        try:
+            if hasattr(USER32, "GetWindowThreadProcessId"):
+                USER32.GetWindowThreadProcessId(wintypes.HWND(fg), ctypes.byref(pid))
+        except Exception:
+            pid = wintypes.DWORD(0)
+        if (
+            fg == self._fg_ok_hwnd
+            and pid.value
+            and pid.value == self._fg_ok_pid
+            and ts < self._fg_ok_until
+        ):
+            return True
+        ok = is_game_foreground()
+        if ok:
+            self._fg_ok_hwnd = fg
+            self._fg_ok_pid = int(pid.value)
+            self._fg_ok_until = ts + _FG_FAST_TTL_SECONDS
+        else:
+            self._fg_ok_hwnd = 0
+            self._fg_ok_pid = 0
+            self._fg_ok_until = 0.0
+        return ok
 
     def foreground_client_size(self) -> tuple[int, int]:
         """前台窗口客户区 (宽, 高)，物理像素（本进程已 DPI aware）。
@@ -1217,16 +1440,17 @@ class InputSink:
         now: float | None = None,
     ) -> bool:
         """把解析后的游戏动作与触控板鼠标事件同步到前景窗口。"""
-        if not allow_any_window and not is_game_foreground():
+        ts = time.monotonic() if now is None else now
+        if not allow_any_window and not self._is_target_foreground(ts):
             # 失焦时：
             # 1) 取消所有待发送任务（如两阶段延迟 Enter、场景按钮 Alt 等待、脉冲/点击队列），
             #    避免几秒后切回游戏时突然补发旧回车或旧点击；
             # 2) 若仍有未确认送达的松键/松鼠标（has_pending_release），继续每帧重试直至释放干净。
+            self.set_look_velocity(0.0, 0.0)
             if self.has_pending_release() or self.has_pending_jobs() or self.active:
                 self.release_all()
             return False
         self.active = True
-        ts = time.monotonic() if now is None else now
 
         # 1) 登记本帧新触发的一次性点按脉冲（非阻塞）
         for act_id in tapped_actions:
@@ -1342,12 +1566,23 @@ class InputSink:
         self._sync_mouse_clicks("left", ts, held_left)
         self._sync_mouse_clicks("right", ts, held_right)
 
-        # 4) 右摇杆 / 触控板鼠标：右摇杆转视角（相对位移，LOOK_SPEED × look_sensitivity），
-        # 触控板鼠标事件在鼠标模式下叠加到同一相对位移上。
-        look_dx = look_x * LOOK_SPEED * dt if dt > 0 else 0.0
-        look_dy = -look_y * LOOK_SPEED * dt if dt > 0 else 0.0
-        delta_x = look_dx + touch_mouse_dx
-        delta_y = look_dy + touch_mouse_dy
+        # 4) 右摇杆 / 触控板鼠标：
+        # - 运行时启用 500Hz 微步投递器时，右摇杆角速度交由独立高频线程以 2ms 步进平滑输出，
+        #   彻底消除 120Hz 发送频率与 60/144/165/240Hz 游戏渲染帧率的拍频卡顿；
+        # - 未启动投递器时（如同步单测），保持原同步按帧投递逻辑。
+        if self.pacer_active:
+            self.set_look_velocity(
+                look_x * LOOK_SPEED,
+                -look_y * LOOK_SPEED,
+                allow_any_window=allow_any_window,
+            )
+            delta_x = touch_mouse_dx
+            delta_y = touch_mouse_dy
+        else:
+            look_dx = look_x * LOOK_SPEED * dt if dt > 0 else 0.0
+            look_dy = -look_y * LOOK_SPEED * dt if dt > 0 else 0.0
+            delta_x = look_dx + touch_mouse_dx
+            delta_y = look_dy + touch_mouse_dy
 
         # 仅在输入方向真正翻转时丢弃不足 1px 的残余（累加前判定），消除
         # 「推了半天才转」的换向迟滞。不能看 carry 的符号：抖动会让 carry
@@ -1435,6 +1670,8 @@ class InputSink:
         self._dither_phase = 0.0
         self._last_delta_x = 0.0
         self._last_delta_y = 0.0
+        self.set_look_velocity(0.0, 0.0)
+        self._fg_ok_until = 0.0
         self._enter_alt_suppress_until = 0.0
         self._context_click_target = None
         self._context_alt_job = None

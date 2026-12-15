@@ -36,7 +36,7 @@ struct Activation final : RuntimeClass<RuntimeClassFlags<ClassicCom>,
 };
 
 struct Session {
-    static constexpr unsigned RING_SAMPLES = 11520; // 120 ms interleaved stereo (5760 frames)
+    static constexpr unsigned RING_SAMPLES = 19200; // 200 ms interleaved stereo (9600 frames)
     ComPtr<IAudioClient> capture, render;
     ComPtr<IAudioCaptureClient> input;
     ComPtr<IAudioRenderClient> output;

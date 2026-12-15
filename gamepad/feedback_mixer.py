@@ -66,6 +66,12 @@ class Mixer:
         if self.signal:
             self.signal.clear()
 
+    def preempt(self, effect_ids):
+        if not effect_ids:
+            return
+        targets = set(effect_ids)
+        self.voices = [v for v in self.voices if v.manual or v.effect.get("id") not in targets]
+
     def play(self, cfg, effect, now, samples, manual=False):
         track = cfg["tracks"][effect["track"]]
         key = effect["id"]
@@ -139,7 +145,7 @@ class Mixer:
                             blocks[side] = trigger_block(spec, force, impact=boost)
             voice.position += 480
         bg = cfg["tracks"]["Environment"]
-        bed = bg["gain"] if live and bg["enabled"] and cfg["mode"] != "event" else 0
+        bed = bg["gain"] if live and bg["enabled"] and cfg["mode"] not in ("event", "controller") else 0
         # Steps are synthesized in the native audio bed, independently of
         # Footstep voices. Cover the entire accent and its decay, even for
         # keyboard movement where no stick input is available.
