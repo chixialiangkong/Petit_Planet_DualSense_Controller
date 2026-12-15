@@ -457,7 +457,11 @@ class XInputBackend:
         self._battery_cache: dict[int, tuple[float, int | None]] = {}
         self._rumbling: set[int] = set()
         self._rumble_gen: dict[int, int] = {}
+        self._last_set_code: dict[int, int] = {}
         self._rumble_lock = threading.Lock()
+
+    def last_set_code(self, index: int) -> int | None:
+        return self._last_set_code.get(int(index))
 
     def state(self, index: int) -> XINPUT_STATE | None:
         if not self.available:
@@ -505,7 +509,9 @@ class XInputBackend:
         with self._rumble_lock:
             self._rumble_gen[index] = self._rumble_gen.get(index, 0) + 1
             vib = XINPUT_VIBRATION(wLeftMotorSpeed=l_speed, wRightMotorSpeed=r_speed)
-            ok = self.dll.XInputSetState(index, ctypes.byref(vib)) == 0
+            rc = int(self.dll.XInputSetState(index, ctypes.byref(vib)))
+            self._last_set_code[int(index)] = rc
+            ok = rc == 0
             if ok:
                 if l_speed or r_speed:
                     self._rumbling.add(index)
@@ -886,9 +892,12 @@ class XInputFeedbackAdapter:
     supports_hd_audio = False
     supports_triggers = False
 
-    def __init__(self, xinput: XInputBackend, index: int, name: str = "") -> None:
+    def __init__(self, xinput: XInputBackend, index: int, name: str = "", *, vid: int = 0, pid: int = 0) -> None:
         self._xinput = xinput
         self.index = int(index)
+        self.vid = int(vid or 0)
+        self.pid = int(pid or 0)
+        self.activity = 0
         self.name = name
         self.path = f"xinput:{self.index}"
         self._connected = True
@@ -896,6 +905,12 @@ class XInputFeedbackAdapter:
         self.motor_error = ""
         self._last_motors: tuple[int, int] | None = None
         self._last_send_at = 0.0
+        self.target_left = 0.0
+        self.target_right = 0.0
+        self.written_left = 0.0
+        self.written_right = 0.0
+        self.last_xinput_code: int | None = None
+        self.write_error_count = 0
 
     @property
     def name(self):
@@ -937,11 +952,19 @@ class XInputFeedbackAdapter:
     def write_output(self, state) -> bool:
         if not self.feedback_ready:
             self._last_motors = None
+            self.target_left = self.target_right = 0.0
             return False
-        start = getattr(state, "xinput_start", DEFAULT_XINPUT_START)
-        boost = getattr(state, "xinput_boost", False)
-        left = _xinput_motor_scale(getattr(state, "left", 0.0), start, boost)
-        right = _xinput_motor_scale(getattr(state, "right", 0.0), start, boost)
+        direct = getattr(state, "direct_motors", None)
+        if direct is not None:
+            left = max(0.0, min(1.0, float(direct[0])))
+            right = max(0.0, min(1.0, float(direct[1])))
+        else:
+            start = getattr(state, "xinput_start", DEFAULT_XINPUT_START)
+            boost = getattr(state, "xinput_boost", False)
+            left = _xinput_motor_scale(getattr(state, "left", 0.0), start, boost)
+            right = _xinput_motor_scale(getattr(state, "right", 0.0), start, boost)
+        self.target_left = round(left, 4)
+        self.target_right = round(right, 4)
         l_speed = max(0, min(65535, int(round(left * 65535))))
         r_speed = max(0, min(65535, int(round(right * 65535))))
         target = (l_speed, r_speed)
@@ -951,7 +974,7 @@ class XInputFeedbackAdapter:
             if target == prev:
                 return True
             # On active motors, coalesce tiny <2% fluctuations within 30 ms so wireless
-            # 2.4 GHz dongles (GameSir / Xbox) never see redundant 100 Hz IOCTL storms,
+            # 2.4 GHz dongles (GameSir / Xbox / BETOP) never see redundant 100 Hz IOCTL storms,
             # while transitions to or from zero always take effect immediately.
             both_active = (target != (0, 0)) and (prev != (0, 0))
             if both_active and max(abs(l_speed - prev[0]), abs(r_speed - prev[1])) < 1310 and (now - self._last_send_at) < 0.03:
@@ -959,16 +982,26 @@ class XInputFeedbackAdapter:
         set_motors = getattr(self._xinput, "set_motors", None)
         if callable(set_motors):
             ok = bool(set_motors(self.index, left, right))
+            code_fn = getattr(self._xinput, "last_set_code", None)
+            if callable(code_fn):
+                self.last_xinput_code = code_fn(self.index)
+            else:
+                self.last_xinput_code = 0 if ok else 1167
         else:
             ok = bool(self._xinput.rumble(self.index, max(left, right), 0.12))
+            self.last_xinput_code = 0 if ok else 1167
         if ok:
             self._last_motors = target
             self._last_send_at = now
+            self.written_left = round(l_speed / 65535.0, 4)
+            self.written_right = round(r_speed / 65535.0, 4)
             if l_speed or r_speed:
                 self.motor_error = ""
         else:
             self._last_motors = None
-            self.motor_error = f"XInput 槽位 {self.index + 1} 震动写入失败，请检查连接和手柄模式"
+            self.write_error_count += 1
+            code_tag = f" (错误码 {self.last_xinput_code})" if self.last_xinput_code not in (None, 0) else ""
+            self.motor_error = f"XInput 槽位 {self.index + 1} 震动写入失败{code_tag}，请检查连接和手柄模式"
         return ok
 
 
@@ -999,12 +1032,15 @@ class GamepadManager:
             for dev in devices:
                 if not dev.native_hid and dev.transport == "xinput":
                     active_xinput_slots.add(dev.index)
+                    activity = getattr(self.xinput, "activity", None)
+                    dev.activity = int(activity(dev.index)) if callable(activity) else 0
                     adapter = self._xinput_adapters.get(dev.index)
                     if adapter is not None:
                         adapter.name = dev.name
+                        adapter.vid = int(dev.vid or 0)
+                        adapter.pid = int(dev.pid or 0)
+                        adapter.activity = dev.activity
                         adapter.connected = True
-                    activity = getattr(self.xinput, "activity", None)
-                    dev.activity = int(activity(dev.index)) if callable(activity) else 0
                     continue
                 if dev.native_hid and dev.path:
                     active_paths.add(dev.path)
@@ -1110,10 +1146,19 @@ class GamepadManager:
             if device.transport == "xinput" and device.connected and getattr(self.xinput, "available", False):
                 adapter = self._xinput_adapters.get(device.index)
                 if adapter is None:
-                    adapter = XInputFeedbackAdapter(self.xinput, device.index, device.name)
+                    adapter = XInputFeedbackAdapter(
+                        self.xinput, device.index, device.name,
+                        vid=int(device.vid or 0), pid=int(device.pid or 0),
+                    )
+                    adapter.activity = int(getattr(device, "activity", 0) or 0)
                     self._xinput_adapters[device.index] = adapter
                 else:
                     adapter.name = device.name
+                    if device.vid:
+                        adapter.vid = int(device.vid)
+                    if device.pid:
+                        adapter.pid = int(device.pid)
+                    adapter.activity = int(getattr(device, "activity", 0) or 0)
                 return adapter if adapter.feedback_ready else None
             return None
 

@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+from .betop_kunpeng50 import BETOP_KUNPENG50_PIDS, BETOP_VID, is_betop_kunpeng50
 from .model import Button, Glyph, Kind, Profile
 
 FACE = "circle"
@@ -290,8 +291,8 @@ _RUMBLE_MODELS = (
 _XUSB_NAMES = {
     (0x37D7, 0x2414): "飞智 冰原狼 4 (Direwolf 4)",
     (0x37D7, 0x2801): "飞智 黑武士 5S (Vader 5S)",
-    (0x20BC, 0x5134): "北通 鲲鹏 BTP-KP50B",
-    (0x20BC, 0x514A): "北通 鲲鹏 BTP-KP50C",
+    (0x20BC, 0x5134): "北通鲲鹏 50 (BTP-KP50B)",
+    (0x20BC, 0x514A): "北通鲲鹏 50 (BTP-KP50C)",
     (0x20BC, 0x5154): "北通 鲲鹏 BTP-KP40D",
     (0x3537, 0x100F): "盖世小鸡 启明星 2 (Nova 2 Lite)",
 }
@@ -325,6 +326,9 @@ def classify_detail(vid: int, pid: int, product_name: str = "") -> tuple[Kind, s
     model = _XUSB_NAMES.get((vid, pid))
     if model:
         return Kind.XBOX, model, DOMESTIC_AND_THIRD_PARTY_VIDS[vid][0], True
+    if is_betop_kunpeng50(vid, pid, name):
+        display = BETOP_KUNPENG50_PIDS.get(pid) if vid == BETOP_VID else None
+        return Kind.XBOX, display or (name if "鲲鹏" in name else f"北通鲲鹏 50 ({name})"), "北通 BETOP", True
     vendor = rumble_model_vendor(name)
     if vendor:
         return Kind.XBOX, name, vendor, True

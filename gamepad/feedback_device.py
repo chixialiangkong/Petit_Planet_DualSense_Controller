@@ -5,6 +5,7 @@ import threading
 import time
 from dataclasses import dataclass
 
+from .betop_kunpeng50 import BETOP_KUNPENG50_ID, is_betop_kunpeng50
 from .haptics import build_trigger_off, build_usb_report
 
 OFF = build_trigger_off()
@@ -29,6 +30,10 @@ class ControllerCapabilities:
     hardware_verified: bool
     requires_quad_verify: bool = False
     hint: str = ""
+    vid: int = 0
+    pid: int = 0
+    xinput_slot: int | None = None
+    profile_id: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -45,6 +50,10 @@ class ControllerCapabilities:
             "hardwareVerified": self.hardware_verified,
             "requiresQuadVerify": self.requires_quad_verify,
             "hint": self.hint,
+            "vid": f"0x{self.vid:04X}" if self.vid else "",
+            "pid": f"0x{self.pid:04X}" if self.pid else "",
+            "xinputSlot": self.xinput_slot,
+            "profileId": self.profile_id,
         }
 
 
@@ -155,6 +164,9 @@ def describe_reader_capabilities(reader) -> ControllerCapabilities:
             hint="Switch 2 Pro 震动为实验性协议（待实机验证），仅支持 USB 连接。",
         )
     if kind == "xinput":
+        vid = int(getattr(reader, "vid", 0) or 0)
+        slot = getattr(reader, "index", None)
+        is_kp50 = is_betop_kunpeng50(vid, pid, name)
         return ControllerCapabilities(
             device_kind="xinput",
             name=name,
@@ -164,10 +176,20 @@ def describe_reader_capabilities(reader) -> ControllerCapabilities:
             independent_grips=True,
             hd_haptics=False,
             adaptive_triggers=False,
-            output_protocol="XInput 标准双马达震动",
-            required_connection="有线 / 蓝牙 / 2.4G 接收器（PC / XInput 模式）",
-            hardware_verified=True,
+            output_protocol="北通鲲鹏 50 · XInput 标准双马达震动" if is_kp50 else "XInput 标准双马达震动",
+            required_connection="USB 有线 / 2.4G 无线接收器 / 蓝牙（请确保手柄处于 PC/XInput 模式且机身屏幕震动未关闭）"
+            if is_kp50
+            else "有线 / 蓝牙 / 2.4G 接收器（PC / XInput 模式）",
+            hardware_verified=not is_kp50,
             requires_quad_verify=False,
+            hint=(
+                "北通鲲鹏 50 通过标准 XInput 驱动左右握把马达；不支持 DualSense 自适应扳机与四声道音频触觉。请确认手柄 2 英寸彩屏中的机身震动未被关闭。"
+                if is_kp50 else ""
+            ),
+            vid=vid,
+            pid=pid,
+            xinput_slot=int(slot) if slot is not None else None,
+            profile_id=BETOP_KUNPENG50_ID if is_kp50 else "generic_xinput",
         )
     return ControllerCapabilities(
         device_kind=kind,
@@ -283,6 +305,7 @@ class Output:
     audio: bool = False
     xinput_start: float = DEFAULT_XINPUT_START  # 仅 XInput 非零输出使用。
     xinput_boost: bool = False
+    direct_motors: tuple[float, float] | None = None  # 预映射 [0..1] 电机转速（北通补偿/校准用，避免重复补偿）
 
     def encode(self):
         if not (0 <= self.left <= .55 and 0 <= self.right <= .55):

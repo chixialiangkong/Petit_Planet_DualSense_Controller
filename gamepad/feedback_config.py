@@ -11,6 +11,12 @@ import tempfile
 import threading
 import wave
 
+from .betop_kunpeng50 import (
+    BETOP_QUICK_PRESETS,
+    BETOP_TUNING_LIMITS,
+    DEVICE_PRESETS,
+    betop_tuning_defaults,
+)
 from .feedback_audio import ROOT
 from .feedback_device import DEFAULT_XINPUT_START
 from .storage_paths import user_data_dir
@@ -69,6 +75,7 @@ def defaults():
     return dict(version=CONFIG_VERSION, tuning=2, enabled=True, gain=.48, mode="smart",
                 autoRecover=True, allowFallback=True, fallbackMenuConfirm=False, firstRunNotice=True,
                 pause=True, triggers=False, grips=True, jump=True,
+                devicePreset="auto", devicePresets={}, betop=betop_tuning_defaults(),
                 xinputStart=DEFAULT_XINPUT_START, xinputCurve="auto",
                 outputs={key: dict(enabled=True, gain=1.) for key in ("left", "right", "l2", "r2")},
                 tracks={name: dict(enabled=True, gain=.8, priority=50) for name in TRACKS},
@@ -99,6 +106,21 @@ def merge(cfg, patch):
     if not isinstance(patch, dict):
         raise ValueError("配置应为对象")
     for k, v in patch.items():
+        if k == "devicePresets":
+            if not isinstance(v, dict):
+                raise ValueError("参数无效 devicePresets")
+            merged_map = dict(cfg["devicePresets"])
+            for dk, dv in v.items():
+                if not isinstance(dk, str) or not re.fullmatch(r"[a-z0-9:_-]{1,64}", dk):
+                    raise ValueError("参数无效 devicePresets")
+                if dv is None:
+                    merged_map.pop(dk, None)
+                    continue
+                if dv not in DEVICE_PRESETS:
+                    raise ValueError("参数无效 devicePresets")
+                merged_map[dk] = dv
+            cfg["devicePresets"] = merged_map
+            continue
         if k not in cfg:
             raise ValueError("未知配置项 " + k)
         old = cfg[k]
@@ -108,6 +130,14 @@ def merge(cfg, patch):
         valid = False
         if type(old) is bool:
             valid = type(v) is bool
+        elif k in BETOP_TUNING_LIMITS and "minStartLeft" in cfg:
+            lo, hi = BETOP_TUNING_LIMITS[k]
+            is_int_only = k in ("kickMs", "minDurationMs")
+            valid = type(v) in ((int,) if is_int_only else (float, int)) and lo <= v <= hi
+        elif k == "preset" and "minStartLeft" in cfg:
+            valid = v in (*BETOP_QUICK_PRESETS.keys(), "custom")
+        elif k == "devicePreset":
+            valid = v in DEVICE_PRESETS
         elif k in LIMITS:
             lo, hi = LIMITS[k]
             valid = (type(v) in (float, int) and lo <= v <= hi and
