@@ -53,14 +53,6 @@
     dualsense: "DualSense",
     switch_pro: "Switch Pro"
   };
-  const pxnTestPresets = [
-    ["light", "轻微震动 (20%/20%)"],
-    ["normal", "普通震动 (40%/40%)"],
-    ["strong", "强烈震动 (75%/75%)"],
-    ["max", "最大震动 (100%/100%)"],
-    ["left", "左侧测试 (100%/0%)"],
-    ["right", "右侧测试 (0%/100%)"]
-  ];
   const betopQuickLabels = {
     soft: "轻柔模式",
     balanced: "均衡模式",
@@ -82,7 +74,6 @@
   const calLevels = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40];
   let cfg, state, samples, timer, page = 4, selection = "TreeChop", dirty = false, busy = false, waveSeq = 0, lastCaps = "", diagResult = null;
   let calState = {running: false, side: "left", index: -1, lastLevel: 0.18, token: 0};
-  let pxnTestDur = 0.50;
 
   const esc = s => String(s ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
   const api = async (op, body = {}) => {
@@ -153,46 +144,6 @@
   function isBetopPanelVisible(){
     const chosen = selectedPresetValue();
     return chosen === "betop_kunpeng_50" || state?.activeDevicePreset === "betop_kunpeng_50" || !!state?.betopActive;
-  }
-
-  function isPxnPanelVisible(){
-    const chosen = selectedPresetValue();
-    return chosen === "pxn_p50s" || state?.activeDevicePreset === "pxn_p50s" || !!state?.pxnActive;
-  }
-
-  function pxnSection(){
-    if(!cfg?.pxn) return "";
-    const show = isPxnPanelVisible();
-    const idsText = (cfg.pxn.customIds || []).join(", ");
-    return `<section class="fb-betop-card" id="fb-pxn-card"${show ? "" : " hidden"}>
-      <div class="fb-live-head">
-        <h2>莱仕达 PXN-P50S 标准震动测试与配置</h2>
-        <div class="fb-row">
-          ${action("pxnStop", "一键停止震动", "danger")}
-        </div>
-      </div>
-      <div id="fb-pxn-status" class="fb-live-grid"></div>
-      <p class="fb-betop-note">PXN-P50S 使用标准 Windows XInput 双马达接口（<code>XInputSetState</code> 0–65535），与 DualSense 高清音频触觉及自适应扳机完全解耦。以下测试百分比为软件输出强度，不代表马达实际物理振幅。</p>
-      <div class="fb-betop-grid">
-        <div class="fb-betop-col">
-          ${control("pxn.intensity", "PXN 震动总强度", pct)}
-          ${control("pxn.leftGain", "左马达（低频）增益", pct)}
-          ${control("pxn.rightGain", "右马达（高频）增益", pct)}
-        </div>
-        <div class="fb-betop-col">
-          <label><span>单次测试持续时间 (秒)</span><input type="number" id="fb-pxn-dur" min="0.05" max="3" step="0.05" value="${pxnTestDur}"></label>
-          <label><span>可配置硬件 VID:PID（可选，逗号分隔）</span><input type="text" id="fb-pxn-ids" class="fb-text-input" placeholder="如 12BD:XXXX（留空按名称/手动识别）" value="${esc(idsText)}"></label>
-          <div class="fb-row">${action("pxnSaveIds", "保存硬件标识")}</div>
-        </div>
-      </div>
-      <div class="fb-betop-sub">
-        <h3>标准马达与预设测试</h3>
-        <div class="fb-row">
-          ${pxnTestPresets.map(([k, label]) => `<button type="button" data-pxn-preset="${k}">${label}</button>`).join("")}
-          ${action("pxnFade", "渐强渐弱测试 (0.8s)", "primary")}
-        </div>
-      </div>
-    </section>`;
   }
 
   function betopSection(){
@@ -302,7 +253,6 @@
       <div id="fb-diag-box" class="fb-diag-box">${diagMarkup()}</div>
     </section>
     ${betopSection()}
-    ${pxnSection()}
     <div class="fb-grid fb-controls">
       <section class="fb-actions-panel">
         <h2>动作震动</h2>
@@ -383,14 +333,11 @@
     });
     const xinput = state?.deviceKind === "xinput";
     const betopOn = isBetopPanelVisible();
-    const pxnOn = isPxnPanelVisible();
     const isSwitch = ["switch_pro", "switch2_pro"].includes(state?.deviceKind);
     const hasSideTest = ["xinput", "switch_pro", "switch2_pro", "ds4", "dualsense_bt"].includes(state?.deviceKind);
     const betopCard = $("#fb-betop-card");
     if(betopCard) betopCard.hidden = !betopOn;
-    const pxnCard = $("#fb-pxn-card");
-    if(pxnCard) pxnCard.hidden = !pxnOn;
-    $("#fb-xinput").hidden = !xinput || betopOn || pxnOn;
+    $("#fb-xinput").hidden = !xinput || betopOn;
     $("#fb-switch").hidden = !(isSwitch || ["ds4", "dualsense_bt"].includes(state?.deviceKind));
     $("#fb-switch").textContent = state?.deviceKind === "switch2_pro"
       ? "USB HD Rumble 2（实验性，待实机验证）。可分别测试左右握把和停止。"
@@ -667,18 +614,6 @@
       ["最近中断 / 写入错误", `${lastInt} · ${writeErr}`],
     ];
     grid.innerHTML = items.map(([k, v]) => `<div class="fb-kv"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("");
-    const pxnGrid = $("#fb-pxn-status");
-    if(pxnGrid){
-      const pxnItems = [
-        ["当前设备名称", s.deviceName || "未连接"],
-        ["设备连接状态", s.usb ? "已连接（震动就绪）" : (s.deviceName ? "已连接（仅输入）" : "未连接")],
-        ["当前输入模式", transportLabels[caps.transport] || caps.transport || "未知"],
-        ["震动控制后端", s.deviceKind === "xinput" ? "Windows XInput (XInputSetState)" : (caps.outputProtocol || "不可用")],
-        ["震动功能可用性", s.usb && caps.rumbleSupported ? "软件通道就绪（待实机验证）" : "不可用（请切换 PC/XInput 模式）"],
-        ["当前左右马达输出", `左 ${Math.round(tm[0] * 100)}% (${Math.round(tm[0] * 65535)}) / 右 ${Math.round(tm[1] * 100)}% (${Math.round(tm[1] * 65535)})`],
-      ];
-      pxnGrid.innerHTML = pxnItems.map(([k, v]) => `<div class="fb-kv"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("");
-    }
     const capHint = $("#fb-cap-hint");
     if(capHint){
       const hintText = caps.hint || (s.usingFallback && s.fallbackReason ? `备用震动说明：${s.fallbackReason}` : "");
@@ -860,10 +795,6 @@
   panel.addEventListener("keydown", ev => { if(ev.key === "Escape") close(true); });
 
   panel.addEventListener("input", ({target: el}) => {
-    if(el.id === "fb-pxn-dur" && !Number.isNaN(el.valueAsNumber)){
-      pxnTestDur = Math.max(0.05, Math.min(3.0, el.valueAsNumber));
-      return;
-    }
     if(!el.dataset.bind) return;
     const parts = el.dataset.bind.split("."), k = parts.pop();
     const obj = parts.reduce((a, b) => a[b], cfg);
@@ -930,17 +861,8 @@
   panel.addEventListener("click", async ev => {
     const el = ev.target.closest("button");
     if(!el) return;
-    const {op, remove, page: target, betopPreset, betopPreview, pxnPreset, calSide, calStep} = el.dataset;
+    const {op, remove, page: target, betopPreset, betopPreview, calSide, calStep} = el.dataset;
     if(op === "close"){ close(true); return; }
-    if(op === "pxnStop"){
-      try{
-        await api("pxn_stop");
-        note("已立即停止 PXN-P50S 震动");
-      } catch(e){
-        note(e.message, true);
-      }
-      return;
-    }
     if(calSide){
       calState.side = calSide;
       render();
@@ -1019,22 +941,7 @@
     }
     busy = true;
     try{
-      if(pxnPreset){
-        await save();
-        await api("pxn_test", {preset: pxnPreset, duration: pxnTestDur});
-        const label = pxnTestPresets.find(([k]) => k === pxnPreset)?.[1] || pxnPreset;
-        note(`已发送 PXN-P50S 测试：${label}，持续 ${pxnTestDur} 秒`);
-      } else if(op === "pxnFade"){
-        await save();
-        await api("pxn_fade", {left: 0.75, right: 0.75, duration: Math.max(0.4, pxnTestDur), fadeIn: 0.18, fadeOut: 0.25});
-        note("正在执行 PXN-P50S 渐强渐弱震动测试");
-      } else if(op === "pxnSaveIds"){
-        const raw = ($("#fb-pxn-ids")?.value || "").trim();
-        const list = raw ? raw.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean) : [];
-        await api("save", {config: {pxn: {customIds: list}}});
-        await fetchState(true);
-        note(list.length ? "已保存 PXN-P50S 自定义硬件标识：" + list.join(", ") : "已清空自定义硬件标识");
-      } else if(betopPreset){
+      if(betopPreset){
         await api("betop_quick_preset", {preset: betopPreset});
         await fetchState(true);
         note("已应用北通鲲鹏 50 预设：" + (betopQuickLabels[betopPreset] || betopPreset));

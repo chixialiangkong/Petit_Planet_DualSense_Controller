@@ -50,7 +50,7 @@ PetitPad **不引入 SDL 或其他第三方手柄依赖**，全部复用项目�
 
 1. **多维度识别（不单纯依赖名称）**：
    - **显式型号名称匹配**：兼容大小写与空格匹配 `PXN-P50S`、`PXN P50S`、`莱仕达 PXN-P50S`、`P50S`。
-   - **可配置的 `VID:PID` 识别机制**（`pxn.customIds`，默认空列表 `[]`）：用户实机连接后可在「触觉反馈 → 震动控制 → 莱仕达 PXN-P50S」卡片中填写 Windows 实际枚举到的 `VID:PID`（如 `XXXX:YYYY`，经 `normalize_vid_pid` 严格校验与去重并持久化保存），即使 Windows 在 XInput 模式下将其上报为通用名称，也可精准自动识别。
+   - **可配置的 `VID:PID` 识别机制**（`pxn.customIds`，默认空列表 `[]`）：支持在 `settings.json` 或 API 配置中填写 Windows 实际枚举到的 `VID:PID`（如 `XXXX:YYYY`，经 `normalize_vid_pid` 严格校验与去重并持久化保存），即使 Windows 在 XInput 模式下将其上报为通用名称，也可精准自动识别。
    - **按设备独立的手动预设**：用户也可在设备预设下拉框中选择「莱仕达 PXN-P50S」，绑定关系按 `device_profile_key` 独立持久化保存，更换其他手柄（如 Xbox 或 DualSense）时不会串用配置。
    - **防误判保护**：未配置对应 `VID:PID` 且未手动绑定时，通用 `Xbox 360 Controller` / `Xbox Wireless Controller` 及其他 PXN 型号（如 `PXN-9607X`）**绝不会被误识别**为 PXN-P50S。
 2. **连接方式推断**：
@@ -64,22 +64,21 @@ PetitPad **不引入 SDL 或其他第三方手柄依赖**，全部复用项目�
 
 ## 4. 震动控制流程
 
-### 4.1 手动测试与 UI 控制流
+### 4.1 统一工作台控制与后端测试接口
 
-UI 面板位于 [ui/feedback.js](file:///D:/Agent_Project/miHOYO/PetitPad/ui/feedback.js)（`#fb-pxn-card`）与 [ui/feedback.css](file:///D:/Agent_Project/miHOYO/PetitPad/ui/feedback.css)，支持：
+前端统一复用 PetitPad 现有「触觉反馈 → 震动控制」实时状态区、设备预设下拉框（含「莱仕达 PXN-P50S」选项）及通用测试按钮（左/右马达测试、握把测试、紧急停止），不额外堆叠独立的 PXN 专用测试面板。
 
-- **实时状态区**：当前设备名称、连接状态、输入模式、震动控制后端、震动功能是否可用、当前左右马达目标与实际写入强度（百分比 + `0–65535` 原始值）。
+后端（[gamepad/feedback_service.py](file:///D:/Agent_Project/miHOYO/PetitPad/gamepad/feedback_service.py) 与 [gamepad/pxn_p50s.py](file:///D:/Agent_Project/miHOYO/PetitPad/gamepad/pxn_p50s.py)）完整保留以下标准测试与控制能力供自动化测试与 API 调用：
+
 - **6 组软件输出强度预设**（标注为软件输出级别，不代表物理振幅）：
   - 轻微震动（20% / 20%）、普通震动（40% / 40%）、强烈震动（75% / 75%）、最大震动（100% / 100%）、左侧测试（100% / 0%）、右侧测试（0% / 100%）。
-- **自定义参数与控制**：全局强度滑块（`pxn.intensity`）、左右马达独立增益滑块（`pxn.leftGain` / `pxn.rightGain`）、持续时间设置（`0.05–3.00 s`）、渐强渐弱测试（`pxn_fade`）、一键停止震动（`pxn_stop`）。
+- **API 控制**：`pxn_test`（预设/自定义左右强度与持续时间 `0.05–3.00 s`）、`pxn_fade`（渐强渐弱）、`pxn_stop`（一键停止），均在 100 Hz 单循环中评估。
 
 调用链路：
 
 ```text
-工作台 UI (#fb-pxn-card)
- -> POST /api/feedback (pxn_test / pxn_fade / pxn_stop)
- -> FeedbackService._manual() 写入 _TimedEnvelope
- -> FeedbackService._tick() (100 Hz 单循环按时间戳评估，零额外定时器线程)
+工作台统一震动控制 / POST /api/feedback (motorLeft / motorRight / rumble / pxn_test / pxn_fade / pxn_stop)
+ -> FeedbackService._manual() / _tick() (100 Hz 单循环，零额外定时器线程)
  -> 应用 pxn.intensity / pxn.leftGain / pxn.rightGain 与左右握把总开关
  -> Output(direct_motors=(left, right))
  -> Writer 单线程 -> XInputFeedbackAdapter.write_output() -> XInputSetState()
@@ -145,8 +144,8 @@ PXN-P50S 完全复用 PetitPad 现有游戏震动事件映射体系（音频识�
 ### 实体设备到手后的快速验证步骤
 
 1. 以 **USB 有线（PC/XInput 模式）** 连接 PXN-P50S，启动 PetitPad 并打开「触觉反馈 → 震动控制」。
-2. 查看界面显示的设备名称、VID/PID、XInput 槽位与传输方式：
-   - 若已自动激活「莱仕达 PXN-P50S」卡片，直接测试；
-   - 若仅显示通用 Xbox 名称，在卡片内填入实际 `VID:PID` 并点击「保存识别 ID」，或手动选择「莱仕达 PXN-P50S」预设。
-3. 依次点击「左侧测试」「右侧测试」「轻微/普通/强烈/最大震动」「渐强渐弱测试」「一键停止震动」，确认实体双马达响应与立即停止表现。
+2. 查看界面实时状态栏显示的设备名称、VID/PID、XInput 槽位与传输方式：
+   - 若已自动识别，直接测试；
+   - 若仅显示通用 Xbox 名称，可在设备预设下拉框中选择「莱仕达 PXN-P50S」，或在配置文件 `pxn.customIds` 中记录实际 `VID:PID`。
+3. 使用工作台现有的「测左马达」「测右马达」「测握把震动」「紧急停止」按钮确认实体双马达响应与立即停止表现。
 4. 切换至 **蓝牙 PC/XInput 模式** 重复步骤 2–3；随后进入游戏验证动作映射震动与拔线/切出自动停震。
