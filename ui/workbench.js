@@ -41,6 +41,7 @@ const DEFAULT_ACTIONS = [
   {id:"build_rotate", name:"旋转物体 / 旋转印花（长按↑）", group:"build", key_label:"E", mode:"long", default_chord:""},
   {id:"build_focus", name:"找角度回到物体", group:"build", key_label:"F", mode:"tap", default_chord:""},
   {id:"build_reclaim", name:"回收物品 / 捡取掉落物", group:"build", key_label:"R", mode:"tap", default_chord:""},
+  {id:"build_cancel", name:"取消 / 返回（短按 B）", group:"build", key_label:"Esc", mode:"tap", default_chord:""},
   {id:"build_tool_1", name:"工具 1（铺路 / 布置 / 加高）", group:"build", key_label:"1", mode:"tap", default_chord:""},
   {id:"build_tool_2", name:"工具 2（清除 / 删除 / 降低）", group:"build", key_label:"2", mode:"tap", default_chord:""},
   {id:"build_tool_3", name:"工具 3（修整边缘）", group:"build", key_label:"3", mode:"tap", default_chord:""},
@@ -63,7 +64,7 @@ const BUILD_GROUPS = ["道路 / 印花", "河流", "山体"];
 
 // 建造模式的默认覆盖层：只列差异键，运行时叠加到普通绑定上。
 const DEFAULT_BUILD_OVERRIDES = {
-  build_rotate:"dpad_up", build_focus:"north", build_reclaim:"west",
+  build_rotate:"dpad_up", build_focus:"north", build_reclaim:"west", build_cancel:"east",
   // 三组工具统一十字键四向点按（↑=1 ↓=2 ←=3 →=4），靠 build_tool_group 只激活当前组。
   build_tool_1:"dpad_up", build_tool_2:"dpad_down", build_tool_3:"dpad_left", build_tool_4:"dpad_right",
   build_river_1:"dpad_up", build_river_2:"dpad_down", build_river_3:"dpad_left", build_river_4:"dpad_right",

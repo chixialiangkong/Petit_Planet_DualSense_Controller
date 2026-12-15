@@ -244,8 +244,8 @@ class NativeHidParserTests(unittest.TestCase):
 
 class BindingsAndChordTests(unittest.TestCase):
     def test_all_petit_planet_actions_have_defaults(self):
-        # 常规动作 32 项（含遥望星空）+ 建造模式专属动作 19 项，共 51。
-        self.assertEqual(len(ACTION_CATALOG), 51)
+        # 常规动作 32 项（含遥望星空）+ 建造模式专属动作 20 项，共 52。
+        self.assertEqual(len(ACTION_CATALOG), 52)
         # 常规动作默认都有绑定；close_ui 改为独立可绑定动作，默认不占用 B；
         # 建造动作的默认键位在 build_overrides 覆盖层，默认全部留空。
         for spec in ACTION_CATALOG:
@@ -265,8 +265,8 @@ class BindingsAndChordTests(unittest.TestCase):
         for action_id in DEFAULT_BUILD_OVERRIDES:
             self.assertIn(action_id, ACTIONS_BY_ID)
         build_ids = [a.id for a in ACTION_CATALOG if a.group == "build"]
-        self.assertEqual(len(build_ids), 19)
-        for action_id in ("build_rotate", "build_focus", "build_reclaim",
+        self.assertEqual(len(build_ids), 20)
+        for action_id in ("build_rotate", "build_focus", "build_reclaim", "build_cancel",
                           "build_tool_1", "build_tool_2", "build_tool_3", "build_tool_4",
                           "build_river_1", "build_river_2", "build_river_3", "build_river_4",
                           "build_hill_1", "build_hill_2", "build_hill_3", "build_hill_4",

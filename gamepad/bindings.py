@@ -144,6 +144,10 @@ ACTION_CATALOG: tuple[ActionSpec, ...] = (
     ActionSpec("build_rotate", "旋转物体 / 旋转印花（长按↑）", "build", "E", "E", "long", ""),
     ActionSpec("build_focus", "找角度回到物体", "build", "F", "F", "tap", ""),
     ActionSpec("build_reclaim", "回收物品 / 捡取掉落物", "build", "R", "R", "tap", ""),
+    # B/○ 在建造层两用：短按 = 发一次 Esc（取消当前操作，例如移动错位时取消），
+    # 但不退出建造层；长按 = 由 phone 动作持续发 Esc，并触发自动退出建造层。
+    # 两者共用 east 键，tap 靠 long_keys 机制推迟到松开帧，长按触发后不再补点按。
+    ActionSpec("build_cancel", "取消 / 返回（短按 B）", "build", "ESC", "Esc", "tap", ""),
     # 三组工具（道路/印花、河流、山体）统一用十字键四个方向点按选工具：
     # ↑=1 / ↓=2 / ←=3 / →=4，靠点按 RB 循环切换的 build_tool_group 决定当前激活
     # 哪一组（见 effective_bindings）。output 就是游戏内的 1/2/3/4，游戏按当前
@@ -185,6 +189,7 @@ DEFAULT_BUILD_OVERRIDES: dict[str, str] = {
     "build_rotate": "dpad_up",       # 长按↑ → E 旋转物体 / 旋转印花（短按↑仍是工具 1）
     "build_focus": "north",          # Y/△ → F 找角度回到物体
     "build_reclaim": "west",         # X/□ → R 回收物品 / 捡取掉落物
+    "build_cancel": "east",          # 短按 B → Esc（取消操作，不退出建造层）
     "stargaze": "",                  # 原 north → 建造层给「找角度」，遥望星空让位
     # 三组工具统一用十字键四向点按：↑=1 / ↓=2 / ←=3 / →=4，靠 build_tool_group
     # 只激活当前组。
