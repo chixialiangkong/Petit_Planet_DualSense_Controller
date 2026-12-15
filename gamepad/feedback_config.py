@@ -17,6 +17,7 @@ from .betop_kunpeng50 import (
     DEVICE_PRESETS,
     betop_tuning_defaults,
 )
+from .pxn_p50s import PXN_CONFIG_LIMITS, normalize_vid_pid, pxn_config_defaults
 from .feedback_audio import ROOT
 from .feedback_device import DEFAULT_XINPUT_START
 from .storage_paths import user_data_dir
@@ -76,6 +77,7 @@ def defaults():
                 autoRecover=True, allowFallback=True, fallbackMenuConfirm=False, firstRunNotice=True,
                 pause=True, triggers=False, grips=True, jump=True,
                 devicePreset="auto", devicePresets={}, betop=betop_tuning_defaults(),
+                pxn=pxn_config_defaults(),
                 xinputStart=DEFAULT_XINPUT_START, xinputCurve="auto",
                 outputs={key: dict(enabled=True, gain=1.) for key in ("left", "right", "l2", "r2")},
                 tracks={name: dict(enabled=True, gain=.8, priority=50) for name in TRACKS},
@@ -121,6 +123,11 @@ def merge(cfg, patch):
                 merged_map[dk] = dv
             cfg["devicePresets"] = merged_map
             continue
+        if k == "customIds" and "intensity" in cfg:
+            if not isinstance(v, list) or len(v) > 16:
+                raise ValueError("参数无效 customIds")
+            cfg["customIds"] = list(dict.fromkeys(normalize_vid_pid(item) for item in v))
+            continue
         if k not in cfg:
             raise ValueError("未知配置项 " + k)
         old = cfg[k]
@@ -130,6 +137,9 @@ def merge(cfg, patch):
         valid = False
         if type(old) is bool:
             valid = type(v) is bool
+        elif k in PXN_CONFIG_LIMITS and "customIds" in cfg:
+            lo, hi = PXN_CONFIG_LIMITS[k]
+            valid = type(v) in (float, int) and lo <= v <= hi
         elif k in BETOP_TUNING_LIMITS and "minStartLeft" in cfg:
             lo, hi = BETOP_TUNING_LIMITS[k]
             is_int_only = k in ("kickMs", "minDurationMs")

@@ -17,6 +17,8 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 
+from .pxn_p50s import PXN_P50S_ID, match_pxn_p50s
+
 BETOP_VID = 0x20BC
 BETOP_KUNPENG50_ID = "betop_kunpeng_50"
 BETOP_KUNPENG50_DISPLAY = "北通鲲鹏 50"
@@ -40,7 +42,7 @@ _KP50_NAME_TOKENS = (
     "kp50",
 )
 
-DEVICE_PRESETS = ("auto", "generic_xinput", BETOP_KUNPENG50_ID, "dualsense", "switch_pro")
+DEVICE_PRESETS = ("auto", "generic_xinput", BETOP_KUNPENG50_ID, PXN_P50S_ID, "dualsense", "switch_pro")
 
 CALIBRATION_STEPS = (0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40)
 
@@ -176,6 +178,9 @@ def resolve_device_preset(cfg: dict, *, device=None, reader=None) -> tuple[str, 
     name = str(getattr(device, "name", "") or getattr(reader, "feedback_name", "") or getattr(reader, "name", "") or "")
     if is_betop_kunpeng50(vid, pid, name):
         return BETOP_KUNPENG50_ID, "auto"
+    pxn_custom = (cfg.get("pxn") or {}).get("customIds") or ()
+    if match_pxn_p50s(vid, pid, name, custom_ids=pxn_custom):
+        return PXN_P50S_ID, "auto"
 
     kind = str(getattr(reader, "feedback_kind", "") or "")
     if kind in ("dualsense", "dualsense_bt"):

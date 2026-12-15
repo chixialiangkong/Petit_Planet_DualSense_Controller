@@ -44,7 +44,7 @@ def main() -> None:
     if leaked:
         parser.error(f"developer personal files leaked into EXE: {', '.join(sorted(leaked))}")
     pyz = archive.open_embedded_archive("PYZ.pyz")
-    for required_mod in ("gamepad.betop_kunpeng50", "gamepad.feedback_fallback", "gamepad.feedback_diag", "gamepad.feedback_service"):
+    for required_mod in ("gamepad.betop_kunpeng50", "gamepad.pxn_p50s", "gamepad.feedback_fallback", "gamepad.feedback_diag", "gamepad.feedback_service"):
         if required_mod not in pyz.toc:
             parser.error(f"missing required module in PYZ: {required_mod}")
     code = pyz.extract("gamepad.menu_navigation")

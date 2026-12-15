@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from .betop_kunpeng50 import BETOP_KUNPENG50_ID, is_betop_kunpeng50
 from .haptics import build_trigger_off, build_usb_report
+from .pxn_p50s import PXN_P50S_ID, infer_connection_transport, match_pxn_p50s
 
 OFF = build_trigger_off()
 DEFAULT_XINPUT_START = .12
@@ -57,7 +58,7 @@ class ControllerCapabilities:
         }
 
 
-def describe_reader_capabilities(reader) -> ControllerCapabilities:
+def describe_reader_capabilities(reader, *, custom_ids=()) -> ControllerCapabilities:
     """Build an accurate capability descriptor from an active feedback reader/adapter."""
     if reader is None:
         return ControllerCapabilities(
@@ -166,11 +167,34 @@ def describe_reader_capabilities(reader) -> ControllerCapabilities:
     if kind == "xinput":
         vid = int(getattr(reader, "vid", 0) or 0)
         slot = getattr(reader, "index", None)
+        hid_path = str(getattr(reader, "hid_path", "") or "")
+        conn_transport = infer_connection_transport(hid_path, "xinput")
         is_kp50 = is_betop_kunpeng50(vid, pid, name)
+        is_pxn = match_pxn_p50s(vid, pid, name, custom_ids=custom_ids)
+        if is_pxn:
+            return ControllerCapabilities(
+                device_kind="xinput",
+                name=name,
+                transport=conn_transport,
+                input_supported=True,
+                rumble_supported=True,
+                independent_grips=True,
+                hd_haptics=False,
+                adaptive_triggers=False,
+                output_protocol="莱仕达 PXN-P50S · XInput 标准双马达震动",
+                required_connection="USB 有线（推荐）/ 蓝牙 PC-XInput 模式 / 2.4GHz 接收器（待实机验证）",
+                hardware_verified=False,
+                requires_quad_verify=False,
+                hint="PXN-P50S 使用标准 XInput 双马达接口（不支持 DualSense 高清音频触觉与自适应扳机）；物理手感待实机验证。",
+                vid=vid,
+                pid=pid,
+                xinput_slot=int(slot) if slot is not None else None,
+                profile_id=PXN_P50S_ID,
+            )
         return ControllerCapabilities(
             device_kind="xinput",
             name=name,
-            transport="xinput",
+            transport=conn_transport,
             input_supported=True,
             rumble_supported=True,
             independent_grips=True,

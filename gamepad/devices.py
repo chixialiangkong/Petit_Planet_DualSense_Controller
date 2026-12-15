@@ -892,11 +892,21 @@ class XInputFeedbackAdapter:
     supports_hd_audio = False
     supports_triggers = False
 
-    def __init__(self, xinput: XInputBackend, index: int, name: str = "", *, vid: int = 0, pid: int = 0) -> None:
+    def __init__(
+        self,
+        xinput: XInputBackend,
+        index: int,
+        name: str = "",
+        *,
+        vid: int = 0,
+        pid: int = 0,
+        hid_path: str = "",
+    ) -> None:
         self._xinput = xinput
         self.index = int(index)
         self.vid = int(vid or 0)
         self.pid = int(pid or 0)
+        self.hid_path = str(hid_path or "")
         self.activity = 0
         self.name = name
         self.path = f"xinput:{self.index}"
@@ -1039,6 +1049,7 @@ class GamepadManager:
                         adapter.name = dev.name
                         adapter.vid = int(dev.vid or 0)
                         adapter.pid = int(dev.pid or 0)
+                        adapter.hid_path = str(dev.path or "")
                         adapter.activity = dev.activity
                         adapter.connected = True
                     continue
@@ -1149,6 +1160,7 @@ class GamepadManager:
                     adapter = XInputFeedbackAdapter(
                         self.xinput, device.index, device.name,
                         vid=int(device.vid or 0), pid=int(device.pid or 0),
+                        hid_path=str(device.path or ""),
                     )
                     adapter.activity = int(getattr(device, "activity", 0) or 0)
                     self._xinput_adapters[device.index] = adapter
@@ -1158,6 +1170,8 @@ class GamepadManager:
                         adapter.vid = int(device.vid)
                     if device.pid:
                         adapter.pid = int(device.pid)
+                    if device.path:
+                        adapter.hid_path = str(device.path)
                     adapter.activity = int(getattr(device, "activity", 0) or 0)
                 return adapter if adapter.feedback_ready else None
             return None

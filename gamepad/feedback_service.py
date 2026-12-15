@@ -44,6 +44,7 @@ from .feedback_fallback import (
     SmartDriverController,
 )
 from .feedback_mixer import Mixer, Signal
+from .pxn_p50s import PXN_P50S_ID, PXN_TEST_PRESETS, PxnP50sRumbleAdapter, _TimedEnvelope
 
 MOTOR_TESTS = {"motorLeft": "left", "motorRight": "right"}
 GRIP_DEVICES = ("xinput", "switch_pro", "switch2_pro", "ds4")
@@ -116,6 +117,7 @@ class FeedbackService:
         self.betop_shaper = BetopMotorShaper()
         self._betop_bite = None      # (started_at, effect_gain)
         self._calibration = None     # (side, level, until)
+        self._pxn_envelope = None    # _TimedEnvelope for PXN-P50S duration/fade tests
         self._active_device_preset = "generic_xinput"
         self._device_preset_source = "auto"
         self._active_device_key = ""
@@ -203,6 +205,7 @@ class FeedbackService:
         self._was_live = False
         self._betop_bite = None
         self._calibration = None
+        self._pxn_envelope = None
         self.betop_shaper.reset()
         self.epoch += 1
         self.commands.clear()
@@ -314,6 +317,54 @@ class FeedbackService:
                 raise ValueError("测试队列已满")
             self.commands.append((time.perf_counter(), self.epoch, "calibrate", {
                 "side": side, "level": level, "duration": duration,
+            }))
+            return {"ok": True}
+        elif op == "pxn_stop":
+            self._pxn_envelope = None
+            self.stop()
+            return {"ok": True}
+        elif op in ("pxn_test", "pxn_fade"):
+            cfg = self.store.config
+            reader = self.latest[1]
+            if self.inhibit:
+                raise ValueError("已紧急停止，请先恢复")
+            if not self.worker.is_alive() or reader is None or not _reader_ready(reader):
+                raise ValueError("请先连接支持 XInput 震动的 PXN-P50S 手柄")
+            if not cfg["grips"] or not cfg["gain"]:
+                raise ValueError("请先开启握把震动并确认全局强度大于 0")
+            preset_key = data.get("preset")
+            if preset_key:
+                if preset_key not in PXN_TEST_PRESETS:
+                    raise ValueError("未知的 PXN 测试预设：" + str(preset_key))
+                spec = PXN_TEST_PRESETS[preset_key]
+                left = float(spec["left"])
+                right = float(spec["right"])
+                duration = float(data.get("duration", spec["duration"]))
+            else:
+                left = float(data.get("left", 0.40))
+                right = float(data.get("right", 0.40))
+                duration = float(data.get("duration", 0.45))
+            fade_in = float(data.get("fadeIn", 0.12 if op == "pxn_fade" else 0.0))
+            fade_out = float(data.get("fadeOut", 0.22 if op == "pxn_fade" else 0.0))
+            for val in (left, right, duration, fade_in, fade_out):
+                if not math.isfinite(val):
+                    raise ValueError("震动参数必须是有限数值")
+            if not (0.0 <= left <= 1.0 and 0.0 <= right <= 1.0):
+                raise ValueError("左右马达强度需在 0%–100% 之间")
+            if not (0.05 <= duration <= 3.0):
+                raise ValueError("持续时间需在 0.05–3.0 秒之间")
+            if fade_in < 0.0 or fade_out < 0.0:
+                raise ValueError("渐强/渐弱时间不能为负")
+            if left == 0.0 and right == 0.0:
+                self._pxn_envelope = None
+                self.stop()
+                return {"ok": True}
+            if len(self.commands) >= self.commands.maxlen:
+                raise ValueError("测试队列已满")
+            self.commands.append((time.perf_counter(), self.epoch, "pxn_test", {
+                "left": left, "right": right, "duration": duration,
+                "fadeIn": fade_in, "fadeOut": fade_out,
+                "label": str(preset_key or ("fade" if op == "pxn_fade" else "custom")),
             }))
             return {"ok": True}
         elif op == "betop_preview":
@@ -505,6 +556,7 @@ class FeedbackService:
         self.betop_shaper.reset()
         self._betop_bite = None
         self._calibration = None
+        self._pxn_envelope = None
         if clear_frames:
             self.frames.clear()
         self.retry_cap = self.retry_hd = 0
@@ -686,6 +738,23 @@ class FeedbackService:
                     now + float(data.get("duration", 0.30)),
                 )
                 self._record_action(f"calibrate-{data['side']}-{round(data['level'] * 100)}%", "manual")
+                continue
+            if op == "pxn_test":
+                self._calibration = None
+                self._betop_bite = None
+                self.mixer.voices.clear()
+                dur = max(0.05, min(3.0, float(data["duration"])))
+                fi = max(0.0, min(dur, float(data.get("fadeIn", 0.0))))
+                fo = max(0.0, min(dur - fi, float(data.get("fadeOut", 0.0)))) if (fi + float(data.get("fadeOut", 0.0)) > dur) else max(0.0, float(data.get("fadeOut", 0.0)))
+                self._pxn_envelope = _TimedEnvelope(
+                    left=float(data["left"]),
+                    right=float(data["right"]),
+                    started_at=now,
+                    duration=dur,
+                    fade_in=fi,
+                    fade_out=fo,
+                )
+                self._record_action("pxn-" + str(data.get("label", "test")), "manual")
                 continue
             if op == "betop_preview":
                 self._calibration = None
@@ -896,15 +965,16 @@ class FeedbackService:
         supports_triggers = _reader_triggers(reader)
         device_kind = _reader_kind(reader)
         device_name = _reader_name(reader)
-        caps = describe_reader_capabilities(reader)
+        caps = describe_reader_capabilities(reader, custom_ids=(cfg.get("pxn") or {}).get("customIds", ()))
         dev_key = device_profile_key(self._connected_device, reader)
         active_preset, preset_source = resolve_device_preset(cfg, device=self._connected_device, reader=reader)
         self._active_device_key = dev_key
         self._active_device_preset = active_preset
         self._device_preset_source = preset_source
         betop_active = (device_kind == "xinput" and active_preset == BETOP_KUNPENG50_ID)
+        pxn_active = (device_kind == "xinput" and active_preset == PXN_P50S_ID)
         curve = cfg["xinputCurve"]
-        boost = device_kind == "xinput" and not betop_active and (
+        boost = device_kind == "xinput" and not betop_active and not pxn_active and (
             curve == "boost" or (curve == "auto" and bool(getattr(reader, "auto_boost", False)))
         )
         if supports_hd:
@@ -920,6 +990,8 @@ class FeedbackService:
                 "xinput": (
                     f"北通鲲鹏 50 专用调校 · XInput 双马达 ({cfg['betop'].get('preset', 'balanced')})"
                     if betop_active
+                    else "莱仕达 PXN-P50S · XInput 标准双马达震动"
+                    if pxn_active
                     else "XInput 双马达震动 · " + ("弱震增强" if boost else "标准")
                 ),
             }.get(device_kind, "握把震动")
@@ -1071,7 +1143,24 @@ class FeedbackService:
                 dr = cal_level if cal_side == "right" else 0.0
                 out = Output(dl * 0.45, dr * 0.45, direct_motors=(dl, dr))
 
-        if not calibrating and device_kind in (*GRIP_DEVICES, "dualsense_bt"):
+        # Handle active PXN-P50S timed/faded rumble test pulse (single-writer, zero extra threads).
+        pxn_testing = False
+        if not calibrating and self._pxn_envelope is not None:
+            if self.inhibit:
+                self._pxn_envelope = None
+            else:
+                pxn_levels = self._pxn_envelope.evaluate(now)
+                if pxn_levels is None:
+                    self._pxn_envelope = None
+                else:
+                    pxn_testing = True
+                    pxn_cfg = cfg.get("pxn") or {}
+                    p_int = float(pxn_cfg.get("intensity", 1.0))
+                    pl = max(0.0, min(1.0, pxn_levels[0] * p_int * float(pxn_cfg.get("leftGain", 1.0)) * (1.0 if output_gain(cfg, "left") > 0 else 0.0)))
+                    pr = max(0.0, min(1.0, pxn_levels[1] * p_int * float(pxn_cfg.get("rightGain", 1.0)) * (1.0 if output_gain(cfg, "right") > 0 else 0.0)))
+                    out = Output(pl * 0.45, pr * 0.45, direct_motors=(pl, pr))
+
+        if not calibrating and not pxn_testing and device_kind in (*GRIP_DEVICES, "dualsense_bt"):
             test = next((v.effect["id"] for v in self.mixer.voices if v.manual), "")
             left = 0 if test == "test-motorRight" else out.left
             right = 0 if test == "test-motorLeft" else out.right
@@ -1112,13 +1201,25 @@ class FeedbackService:
                 elif test == "test-motorLeft":
                     shaped_r = 0.0
                 out = Output(left, right, direct_motors=(shaped_l, shaped_r))
+            elif pxn_active:
+                pxn_cfg = cfg.get("pxn") or {}
+                p_int = float(pxn_cfg.get("intensity", 1.0))
+                p_lg = float(pxn_cfg.get("leftGain", 1.0))
+                p_rg = float(pxn_cfg.get("rightGain", 1.0))
+                dl = 0.0 if left < 0.015 else min(1.0, (left / 0.45) * p_int * p_lg)
+                dr = 0.0 if right < 0.015 else min(1.0, (right / 0.45) * p_int * p_rg)
+                if test == "test-motorRight":
+                    dl = 0.0
+                elif test == "test-motorLeft":
+                    dr = 0.0
+                out = Output(left, right, direct_motors=(dl, dr))
             elif device_kind == "xinput" and (left or right):
                 out = Output(left, right, xinput_start=cfg["xinputStart"], xinput_boost=boost)
             elif device_kind == "dualsense_bt":
                 out = Output(left, right, l2=out.l2, r2=out.r2, audio=False)
             else:
                 out = Output(left, right)
-        elif not calibrating and not supports_triggers and (out.l2 != OFF or out.r2 != OFF):
+        elif not calibrating and not pxn_testing and not supports_triggers and (out.l2 != OFF or out.r2 != OFF):
             out = Output(out.left, out.right, audio=out.audio)
 
         if self.mixer.bg_limit_hits > self._seen_bg_limits:
@@ -1130,7 +1231,7 @@ class FeedbackService:
 
         if self.epoch != key[-1] or self.inhibit:
             self.writer.set()
-        elif live or self.mixer.voices or self.hd or calibrating or self._betop_bite is not None:
+        elif live or self.mixer.voices or self.hd or calibrating or pxn_testing or self._betop_bite is not None:
             self.writer.set(reader, out)
         else:
             if self.writer.desired[0] is not None and self.writer.applied[0] is reader:
@@ -1146,7 +1247,7 @@ class FeedbackService:
             except OSError as exc:
                 self._failed_render(now, exc)
 
-        active = live or bool(self.mixer.voices) or calibrating or self._betop_bite is not None
+        active = live or bool(self.mixer.voices) or calibrating or pxn_testing or self._betop_bite is not None
         self.delay = round((time.perf_counter() - now) * 1000, 3) if active else None
         clip = self.clip
         motor_error = str(getattr(reader, "motor_error", "") or "")
@@ -1159,6 +1260,7 @@ class FeedbackService:
         elif active:
             output_label = (
                 "北通鲲鹏 50 · 双马达" if betop_active
+                else "莱仕达 PXN-P50S · XInput 双马达" if pxn_active
                 else "HD Rumble 2" if device_kind == "switch2_pro"
                 else "HD Rumble" if device_kind == "switch_pro"
                 else "双马达震动" if device_kind in ("xinput", "ds4")
@@ -1195,6 +1297,7 @@ class FeedbackService:
             activeDevicePreset=active_preset,
             devicePresetSource=preset_source,
             betopActive=betop_active,
+            pxnActive=pxn_active,
             calibrating=calibrating,
             vid=f"0x{vid_val:04X}" if vid_val else "",
             pidHex=f"0x{pid_val:04X}" if pid_val else "",
