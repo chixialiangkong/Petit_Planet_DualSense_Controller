@@ -185,3 +185,35 @@ def build_bt_report(usb_payload: bytes, sequence: int = 0) -> bytes:
     crc = zlib.crc32(crc_input) & 0xFFFFFFFF
     body.extend(crc.to_bytes(4, "little"))
     return bytes(body)
+
+
+def build_ds4_usb_report(left: float = 0.0, right: float = 0.0) -> bytes:
+    """Build a 32-byte Sony DualShock 4 USB output report (report ID 0x05).
+
+    Byte 1 flag 0x01 enables standard rumble without touching LED or flash state.
+    Byte 4 = weak/high-frequency right motor (0..255), byte 5 = strong/low-frequency left motor (0..255).
+    """
+    l_val = max(0.0, min(1.0, float(left)))
+    r_val = max(0.0, min(1.0, float(right)))
+    pkt = bytearray(32)
+    pkt[0] = 0x05
+    pkt[1] = 0x01
+    pkt[4] = _clamp_u8(r_val * 255)
+    pkt[5] = _clamp_u8(l_val * 255)
+    return bytes(pkt)
+
+
+def build_ds4_bt_report(left: float = 0.0, right: float = 0.0) -> bytes:
+    """Build a 78-byte Sony DualShock 4 Bluetooth output report (report ID 0x11 + CRC32)."""
+    l_val = max(0.0, min(1.0, float(left)))
+    r_val = max(0.0, min(1.0, float(right)))
+    body = bytearray(74)
+    body[0] = 0x11
+    body[1] = 0xC0  # HID + CRC enable
+    body[2] = 0x20
+    body[3] = 0x01  # enable rumble only (leave LED unchanged)
+    body[6] = _clamp_u8(r_val * 255)
+    body[7] = _clamp_u8(l_val * 255)
+    crc = zlib.crc32(bytes([BT_CRC_SEED]) + bytes(body)) & 0xFFFFFFFF
+    body.extend(crc.to_bytes(4, "little"))
+    return bytes(body)

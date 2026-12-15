@@ -146,6 +146,7 @@ SONY_NAMES = {
 }
 
 NINTENDO_NAMES = {
+    0x2069: "Nintendo Switch 2 Pro 控制器",
     0x2009: "Nintendo Switch Pro 控制器",
     0x2006: "Joy-Con (L)",
     0x2007: "Joy-Con (R)",
@@ -163,12 +164,10 @@ XBOX_PIDS = {
 DOMESTIC_AND_THIRD_PARTY_VIDS: dict[int, tuple[str, bool]] = {
     0x3285: ("飞智 Flydigi", True),
     0x0B43: ("飞智 Flydigi", True),
-    0x2F24: ("飞智 Flydigi", True),
+    0x2F24: ("盖世小鸡 GameSir", True),
     0x37D7: ("飞智 Flydigi", True),
     0x20BC: ("北通 BETOP", True),
     0x1A34: ("北通 BETOP", True),
-    0x0E6F: ("北通 BETOP", True),
-    0x24C6: ("北通 BETOP", True),
     0x3537: ("盖世小鸡 GameSir", True),
     0x2E24: ("盖世小鸡 GameSir", True),
     0x357B: ("盖世小鸡 GameSir", True),
@@ -204,6 +203,8 @@ BRAND_KEYWORDS: tuple[tuple[str, Kind, str, bool], ...] = (
     ("冰原狼", Kind.XBOX, "飞智 Flydigi", True),
     ("vader", Kind.XBOX, "飞智 Flydigi", True),
     ("黑武士", Kind.XBOX, "飞智 Flydigi", True),
+    ("apex 5", Kind.XBOX, "飞智 Flydigi", True),
+    ("apex5", Kind.XBOX, "飞智 Flydigi", True),
     ("apex 4", Kind.XBOX, "飞智 Flydigi", True),
     ("apex 3", Kind.XBOX, "飞智 Flydigi", True),
     ("八爪鱼", Kind.XBOX, "飞智 Flydigi", True),
@@ -277,6 +278,33 @@ BRAND_KEYWORDS: tuple[tuple[str, Kind, str, bool], ...] = (
 )
 
 
+# 匹配常见的空格、连字符、接收器名称及中文型号。共享 ID 不能唯一确定型号时只按名称匹配。
+_RUMBLE_MODELS = (
+    ("飞智 Flydigi", ("dunefox", "沙漠狐")),
+    ("飞智 Flydigi", ("direwolf4", "冰原狼4")),
+    ("飞智 Flydigi", ("vader5s", "黑武士5s")),
+    ("北通 BETOP", ("kunpeng", "鲲鹏", "btpkp")),
+    ("盖世小鸡 GameSir", ("nova2lite", "novalite2", "启明星2")),
+    ("盖世小鸡 GameSir", ("supernova", "超新星")),
+)
+_XUSB_NAMES = {
+    (0x37D7, 0x2414): "飞智 冰原狼 4 (Direwolf 4)",
+    (0x37D7, 0x2801): "飞智 黑武士 5S (Vader 5S)",
+    (0x20BC, 0x5134): "北通 鲲鹏 BTP-KP50B",
+    (0x20BC, 0x514A): "北通 鲲鹏 BTP-KP50C",
+    (0x20BC, 0x5154): "北通 鲲鹏 BTP-KP40D",
+    (0x3537, 0x100F): "盖世小鸡 启明星 2 (Nova 2 Lite)",
+}
+
+
+def rumble_model_vendor(name: str) -> str:
+    compact = "".join(ch for ch in name.casefold() if ch.isalnum())
+    for vendor, matches in _RUMBLE_MODELS:
+        if any(alias in compact for alias in matches):
+            return vendor
+    return ""
+
+
 def classify_detail(vid: int, pid: int, product_name: str = "") -> tuple[Kind, str, str, bool]:
     """精准识别手柄，返回 (归属布局 Kind, 展示型号名, 品牌名, 是否国产品牌)。
 
@@ -289,9 +317,23 @@ def classify_detail(vid: int, pid: int, product_name: str = "") -> tuple[Kind, s
     name = (product_name or "").strip()
     lower = name.lower()
 
+    # PC 有线和接收器共用这个 ID，Windows 的 XUSB 驱动可能只提供 Xbox 通用名。
+    if (vid, pid) == (0x37D7, 0x2501):
+        return Kind.XBOX, "飞智 八爪鱼 5 (Flydigi Apex 5)", "飞智 Flydigi", True
+    if vid == NINTENDO_VID and pid in (0x2009, 0x2069):
+        return Kind.SWITCH, NINTENDO_NAMES[pid], "Nintendo", False
+    model = _XUSB_NAMES.get((vid, pid))
+    if model:
+        return Kind.XBOX, model, DOMESTIC_AND_THIRD_PARTY_VIDS[vid][0], True
+    vendor = rumble_model_vendor(name)
+    if vendor:
+        return Kind.XBOX, name, vendor, True
+
     # 1) 优先按产品名里的明确国产/品牌关键词识别（即使手柄在 XInput 模式下借用了 045E VID）
     for keyword, kind, brand, domestic in BRAND_KEYWORDS:
         if keyword in lower:
+            if keyword == "xbox" and vid in DOMESTIC_AND_THIRD_PARTY_VIDS:
+                break  # XUSB 驱动通用名不能覆盖已知的厂商 VID。
             if kind == Kind.PLAYSTATION and vid == SONY_VID:
                 return kind, SONY_NAMES.get(pid, name), brand, False
             if kind == Kind.SWITCH and vid == NINTENDO_VID:

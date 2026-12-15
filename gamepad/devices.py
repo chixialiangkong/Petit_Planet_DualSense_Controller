@@ -14,9 +14,10 @@ import threading
 import time
 from ctypes import wintypes
 
+from .feedback_device import DEFAULT_XINPUT_START
 from .hid_native import NativeHidReader, supports_native_hid
 from .model import Button, Device, Kind, Reading
-from .profiles import MICROSOFT_VID, NINTENDO_VID, SONY_VID, classify_detail
+from .profiles import MICROSOFT_VID, NINTENDO_VID, SONY_VID, classify_detail, rumble_model_vendor
 
 MAX_CONTROLLERS = 4
 HIDP_STATUS_SUCCESS = 0x00110000
@@ -335,8 +336,22 @@ def _read_hid_meta(path: str) -> dict | None:
         kernel32.CloseHandle(wintypes.HANDLE(handle))
 
 
+_HID_META_CACHE: dict[str, dict | None] = {}
+_HID_META_LOCK = threading.Lock()
+
+
+def clear_hid_meta_cache() -> None:
+    """清空已连接 HID 路径的元数据缓存（供界面手动「重新扫描」或单测强制刷新）。"""
+    with _HID_META_LOCK:
+        _HID_META_CACHE.clear()
+
+
 def list_hid_pads() -> list[dict]:
-    """枚举当前在线的 HID 游戏控制器设备（优先筛选 UsagePage=0x01, Usage=0x04/0x05）。"""
+    """枚举当前在线的 HID 游戏控制器设备（优先筛选 UsagePage=0x01, Usage=0x04/0x05）。
+
+    对仍在线的同一设备路径复用缓存元数据，避免后台每 1.2s 重新打开蓝牙 HID 句柄并调用
+    HidD_GetProductString / HidD_GetSerialNumberString 抢占无线信道造成蓝牙抖动或掉线。
+    """
     guid = _hid_guid()
     if guid is None:
         return []
@@ -381,16 +396,28 @@ def list_hid_pads() -> list[dict]:
                 continue
             # DevicePath 从缓冲区偏移 4 字节处开始（UTF-16LE NUL 结尾完整路径）
             path = ctypes.wstring_at(ctypes.addressof(buffer) + 4)
-            if not path or path.lower() in seen_paths:
+            path_key = path.lower() if path else ""
+            if not path_key or path_key in seen_paths:
                 continue
-            seen_paths.add(path.lower())
+            seen_paths.add(path_key)
+
+            with _HID_META_LOCK:
+                has_cached = path_key in _HID_META_CACHE
+                cached_meta = _HID_META_CACHE.get(path_key)
+            if has_cached:
+                if cached_meta is not None:
+                    found.append(dict(cached_meta))
+                continue
 
             meta = _read_hid_meta(path)
             if meta is None:
+                # 首次读取句柄暂时忙碌时不缓存负结果，下次重扫允许重试
                 continue
             is_gamepad_usage = meta["usage_page"] == 0x01 and meta["usage"] in (0x04, 0x05)
             if not is_gamepad_usage:
-                # 忽略耳机音量键、鼠标/键盘子集合、厂商配置通道，避免误抓非手柄句柄
+                # 忽略耳机音量键、鼠标/键盘子集合、厂商配置通道，缓存为 None 避免每轮重复打开句柄
+                with _HID_META_LOCK:
+                    _HID_META_CACHE[path_key] = None
                 continue
             # 若 HID ProductString 缺失或仅为通用 XInput 描述，尝试补查注册表 FriendlyName
             if not meta["product"] or "xinput" in meta["product"].lower() or "hid-compliant" in meta["product"].lower():
@@ -404,7 +431,12 @@ def list_hid_pads() -> list[dict]:
                         if val and "hid-compliant" not in val.lower() and "符合 hid" not in val.lower():
                             meta["product"] = val
                             break
+            with _HID_META_LOCK:
+                _HID_META_CACHE[path_key] = dict(meta)
             found.append(meta)
+        with _HID_META_LOCK:
+            for stale_key in [k for k in _HID_META_CACHE if k not in seen_paths]:
+                _HID_META_CACHE.pop(stale_key, None)
     finally:
         setupapi.SetupDiDestroyDeviceInfoList(wintypes.HANDLE(handle))
     return found
@@ -434,7 +466,7 @@ class XInputBackend:
         if self.dll.XInputGetState(index, ctypes.byref(state)) != 0:
             self._packets.pop(index, None)
             self._battery_cache.pop(index, None)
-            self._rumbling.discard(index)
+            # 一次读取失败不能证明马达已经停下，保留标记以便后续停震重试。
             return None
         packet = int(state.dwPacketNumber)
         previous = self._packets.get(index)
@@ -759,13 +791,11 @@ def discover(
     slots = [index for index in range(MAX_CONTROLLERS) if backend.state(index) is not None]
     pads = list_hid_pads() if hid_pads is None else list(hid_pads)
     devices: list[Device] = []
-    used_physical_keys: set[str] = set()
 
     if slots:
-        # XInput 槽位只优先匹配非原生 HID 设备，或与槽位对齐的设备
+        # 原生 HID 设备单独枚举，不能被虚拟 XInput 占位吞掉。
         xinput_candidates = [p for p in pads if not supports_native_hid(int(p.get("vid", 0) or 0), int(p.get("pid", 0) or 0))]
-        pool = xinput_candidates if len(xinput_candidates) >= len(slots) else pads
-        pairs = pair_slots(slots, pool)
+        pairs = pair_slots(slots, xinput_candidates)
         for index in slots:
             info = pairs.get(index, {})
             vid = int(info.get("vid", 0) or 0)
@@ -793,9 +823,6 @@ def discover(
                     activity=int(activity(index)) if callable(activity) else 0,
                 )
             )
-            phys_key = _hid_physical_key(info)
-            if phys_key:
-                used_physical_keys.add(phys_key)
 
     if include_native_hid:
         native_idx = 0
@@ -809,7 +836,7 @@ def discover(
                 continue
             phys_key = _hid_physical_key(pad)
             if phys_key is not None:
-                if phys_key in used_physical_keys or phys_key in seen_physical_keys:
+                if phys_key in seen_physical_keys:
                     continue
                 seen_physical_keys.add(phys_key)
             kind, name, vendor, domestic = classify_detail(vid, pid, str(pad.get("product", "") or ""))
@@ -839,13 +866,17 @@ def discover(
     return devices
 
 
-def _xinput_motor_scale(level: float) -> float:
+def _xinput_motor_scale(level: float, start: float = DEFAULT_XINPUT_START, boost: bool = False) -> float:
     """将 Mixer [0..0.45] 输出映射到 ERM 偏心马达 [0..1.0]，带启转补偿与底噪死区。"""
     val = max(0.0, float(level))
     if val < 0.015:
         return 0.0
     norm = min(1.0, val / 0.45)
-    return min(1.0, 0.12 + 0.88 * norm)
+    if boost:
+        # 提升弱脉冲，强脉冲平滑回到原上限，零输出及噪声门不变。
+        norm = norm ** .70
+    floor = max(0., min(.40, start))
+    return min(1.0, floor + (1 - floor) * norm)
 
 
 class XInputFeedbackAdapter:
@@ -858,11 +889,38 @@ class XInputFeedbackAdapter:
     def __init__(self, xinput: XInputBackend, index: int, name: str = "") -> None:
         self._xinput = xinput
         self.index = int(index)
-        self.name = str(name or "")
+        self.name = name
         self.path = f"xinput:{self.index}"
-        self.connected = True
+        self._connected = True
+        self.connection_generation = 0
+        self.motor_error = ""
         self._last_motors: tuple[int, int] | None = None
         self._last_send_at = 0.0
+
+    @property
+    def name(self):
+        return self._name
+
+    @name.setter
+    def name(self, value):
+        value = str(value or "")
+        if getattr(self, "_name", None) != value:
+            self._name = value
+            self.auto_boost = bool(rumble_model_vendor(self._name))
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    @connected.setter
+    def connected(self, value: bool) -> None:
+        if value != self._connected:
+            self._last_motors = None
+            if value:
+                # 同槽重连后，即使目标转速没变，Writer 也必须重新下发。
+                self.connection_generation += 1
+                self.motor_error = ""
+            self._connected = value
 
     @property
     def feedback_name(self) -> str:
@@ -880,8 +938,10 @@ class XInputFeedbackAdapter:
         if not self.feedback_ready:
             self._last_motors = None
             return False
-        left = _xinput_motor_scale(getattr(state, "left", 0.0))
-        right = _xinput_motor_scale(getattr(state, "right", 0.0))
+        start = getattr(state, "xinput_start", DEFAULT_XINPUT_START)
+        boost = getattr(state, "xinput_boost", False)
+        left = _xinput_motor_scale(getattr(state, "left", 0.0), start, boost)
+        right = _xinput_motor_scale(getattr(state, "right", 0.0), start, boost)
         l_speed = max(0, min(65535, int(round(left * 65535))))
         r_speed = max(0, min(65535, int(round(right * 65535))))
         target = (l_speed, r_speed)
@@ -904,8 +964,11 @@ class XInputFeedbackAdapter:
         if ok:
             self._last_motors = target
             self._last_send_at = now
+            if l_speed or r_speed:
+                self.motor_error = ""
         else:
             self._last_motors = None
+            self.motor_error = f"XInput 槽位 {self.index + 1} 震动写入失败，请检查连接和手柄模式"
         return ok
 
 
@@ -1044,9 +1107,9 @@ class GamepadManager:
                     return None
                 ready = getattr(reader, "feedback_ready", reader.usb_feedback_ready)
                 return reader if ready else None
-            if device.transport == "xinput" and getattr(self.xinput, "available", False):
+            if device.transport == "xinput" and device.connected and getattr(self.xinput, "available", False):
                 adapter = self._xinput_adapters.get(device.index)
-                if adapter is None or not adapter.connected:
+                if adapter is None:
                     adapter = XInputFeedbackAdapter(self.xinput, device.index, device.name)
                     self._xinput_adapters[device.index] = adapter
                 else:
@@ -1077,11 +1140,10 @@ class GamepadManager:
                 return self.winmm.read(device.index, device=device)
             device.battery = self.xinput.battery(device.index)
             reading = self.xinput.read(device.index, device=device)
+            device.connected = bool(reading.connected)
             adapter = self._xinput_adapters.get(device.index)
             if adapter is not None:
                 adapter.connected = bool(reading.connected)
-                if not reading.connected:
-                    self._xinput_adapters.pop(device.index, None)
             device.activity = int(getattr(reading, "activity", 0) or 0)
             return reading
 

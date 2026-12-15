@@ -12,6 +12,7 @@ import threading
 import time
 from ctypes import wintypes
 
+from . import switch2
 from .model import Button, Kind, Reading
 
 SONY_VID = 0x054C
@@ -38,6 +39,10 @@ INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 # 恢复为安全中立状态，避免无效报文或读帧停滞时旧按键被无限期保留（H2）。
 # 0.75s 足以容忍蓝牙偶发丢帧 / 手柄省电抖动，又不至于让失效输入长时间卡住。
 HID_INPUT_STALE_SECONDS = 0.75
+# Switch Pro 蓝牙 0x3F 简化 HID 模式仅在按键/摇杆状态变化时才上报（非连续流式），
+# 需更宽的有效期并在收到 0x3F 时自动补发 0x30 完整流模式切换。
+HID_BT_SIMPLE_SWITCH_STALE_SECONDS = 5.0
+READ_WAIT_MS = 350
 
 
 class OVERLAPPED(ctypes.Structure):
@@ -193,7 +198,7 @@ def supports_native_hid(vid: int, pid: int) -> bool:
     """判断该 VID/PID 是否具备原生 HID 报文解析器。"""
     if vid == SONY_VID and (pid in DUALSENSE_PIDS or pid in DUALSHOCK4_PIDS):
         return True
-    if vid == NINTENDO_VID and pid in SWITCH_PRO_PIDS:
+    if vid == NINTENDO_VID and (pid in SWITCH_PRO_PIDS or pid == switch2.PRODUCT_ID):
         return True
     return False
 
@@ -606,6 +611,29 @@ def parse_switch_pro_report(data: bytes, *, name: str = "Switch Pro 控制器") 
     return None
 
 
+def parse_switch2_pro_report(data: bytes, name: str) -> tuple[Reading, None] | None:
+    """USB 0x09 Pro and 0x05 unified reports use different button and stick offsets."""
+    if len(data) != 64 or data[0] not in (0x09, 0x05):
+        return None
+    if data[0] == 0x05:
+        # Unified format follows the original Pro layout except for the extra buttons.
+        result = parse_switch_pro_report(bytes((0x30, 0, 0)) + data[5:8] + data[11:17], name=name)
+        return (result[0], None) if result else None
+    right, left, system = data[3:6]
+    keys = (
+        (Button.SOUTH, Button.EAST, Button.WEST, Button.NORTH, Button.R1, Button.R2, Button.START, Button.R3),
+        (Button.DPAD_DOWN, Button.DPAD_RIGHT, Button.DPAD_LEFT, Button.DPAD_UP, Button.L1, Button.L2, Button.BACK, Button.L3),
+        (Button.GUIDE, Button.SHARE),
+    )
+    pressed = frozenset(button for bits, row in zip((right, left, system), keys)
+                        for bit, button in enumerate(row) if bits & (1 << bit))
+    axes = int.from_bytes(data[6:12], "little")
+    lx, ly, rx, ry = (_norm_12bit_axis((axes >> shift) & 4095) for shift in (0, 12, 24, 36))
+    return Reading(connected=True, name=name, kind=Kind.SWITCH, pressed=pressed,
+                   left_x=lx, left_y=ly, right_x=rx, right_y=ry,
+                   left_trigger=float(Button.L2 in pressed), right_trigger=float(Button.R2 in pressed)), None
+
+
 def parse_hid_report(
     vid: int, pid: int, data: bytes, *, name: str = "", bt_simple: bool | None = None
 ) -> tuple[Reading, int | None] | None:
@@ -622,6 +650,8 @@ def parse_hid_report(
         return parse_dualshock4_report(data, name=name or "DualShock 4 无线控制器")
     if vid == NINTENDO_VID and pid in SWITCH_PRO_PIDS:
         return parse_switch_pro_report(data, name=name or "Switch Pro 控制器")
+    if vid == NINTENDO_VID and pid == switch2.PRODUCT_ID:
+        return parse_switch2_pro_report(data, name or "Nintendo Switch 2 Pro 控制器")
     return None
 
 
@@ -678,18 +708,36 @@ class NativeHidReader:
         self._writable = True
         self._last_switch_rumble: bytes | None = None
         self._last_switch_rumble_at = 0.0
+        self._switch_report_len = 0
+        self.connection_generation = 0
+        self._bt_seq = 0
+        self._last_ds4_rumble: tuple[int, int] | None = None
+        self.motor_error = ""
         self.report_mode = ""
         self.recovery_attempts = 0
         self.keepalives_sent = 0
         self._seen_bt_full = False
         self._last_recovery_at = 0.0
         self._last_keepalive_at = 0.0
+        # Windows 11 经典蓝牙 HID (hidbth.sys) 路径格式为 {00001124-0000-1000-8000-00805f9b34fb}，
+        # BLE HOGP (bthleenum.sys) 路径格式为 {00001812-0000-1000-8000-00805f9b34fb}，均不含 "bth" 字样！
         self._bluetooth_path = any(
-            token in path.lower() for token in ("bth", "bluetooth", "bthport")
+            token in path.lower()
+            for token in ("bth", "bluetooth", "bthport", "00001124-", "00001812-")
         )
         self._kernel32 = kernel32
         self._hid = hid
         self._get_last_error = get_last_error or ctypes.get_last_error
+
+    @property
+    def _is_switch2(self) -> bool:
+        return self.vid == NINTENDO_VID and self.pid == switch2.PRODUCT_ID
+
+    @property
+    def rumble_refresh(self) -> float:
+        if self._is_switch2:
+            return .012
+        return .05 if self.vid == NINTENDO_VID and self.pid in SWITCH_PRO_PIDS else 0.
 
     @property
     def _is_dualsense(self) -> bool:
@@ -750,6 +798,11 @@ class NativeHidReader:
             self._handle = handle
             self._closing = False
         self._stop.clear()
+        self._last_switch_rumble = None
+        self._last_ds4_rumble = None
+        self._switch_report_len = 0
+        self.connection_generation += 1
+        self.motor_error = ""
         # 重连后重新计数，避免沿用上一次连接的帧数掩盖「这次一帧都没读到」。
         with self._lock:
             self.frames_received = 0
@@ -796,34 +849,21 @@ class NativeHidReader:
         try:
             if self._is_dualsense:
                 self._request_full_report(handle)
-            elif self.vid == NINTENDO_VID and self.pid in SWITCH_PRO_PIDS:
+            elif self.vid == NINTENDO_VID and self.pid in SWITCH_PRO_PIDS and self._writable:
                 # USB Switch Pro 握手并切到标准 0x30 报文，蓝牙忽略写失败即可。
                 # 部分 Windows HID 驱动要求写入缓冲不小于 OutputReportByteLength，
                 # 短包会被静默丢弃导致设备一直停在 0x3F / 非标准报告上，
                 # 因此短包失败后再补一次 64 字节对齐包。
-                results = {"80-02": bool(self._write_switch_cmd(handle, bytes([0x80, 0x02])))}
-                time.sleep(0.02)
-                results["80-04"] = bool(self._write_switch_cmd(handle, bytes([0x80, 0x04])))
-                time.sleep(0.02)
-                pkt_len = self.output_len if self.output_len >= 12 else 64
-                pkt = bytearray(pkt_len)
-                pkt[0] = 0x01
-                pkt[1] = self._next_pkt()
-                pkt[2:6] = SWITCH_PRO_NEUTRAL_RUMBLE
-                pkt[6:10] = SWITCH_PRO_NEUTRAL_RUMBLE
-                pkt[10] = 0x03
-                pkt[11] = 0x30
-                results["03-30"] = bool(self._write_raw(handle, bytes(pkt)))
+                results = {}
+                if not self._bluetooth_path and self.output_len != 49:
+                    results["80-02"] = self._write_switch_cmd(handle, bytes([0x80, 0x02]))
+                    time.sleep(0.02)
+                    results["80-04"] = self._write_switch_cmd(handle, bytes([0x80, 0x04]))
+                    time.sleep(0.02)
+                results["03-30"] = self._write_switch_subcmd(handle, 0x03, 0x30)
                 time.sleep(0.015)
                 # Enable Switch Pro HD Rumble (subcommand 0x48 = 0x01).
-                vib = bytearray(pkt_len)
-                vib[0] = 0x01
-                vib[1] = self._next_pkt()
-                vib[2:6] = SWITCH_PRO_NEUTRAL_RUMBLE
-                vib[6:10] = SWITCH_PRO_NEUTRAL_RUMBLE
-                vib[10] = 0x48
-                vib[11] = 0x01
-                results["48-01"] = bool(self._write_raw(handle, bytes(vib)))
+                results["48-01"] = self._write_switch_subcmd(handle, 0x48, 0x01)
                 # 诊断字段与 diag_snapshot() 并发读写：写入必须在锁内完成，
                 # 否则快照里的 dict(self.handshake_results) 可能撞上
                 # 「dictionary changed size during iteration」。
@@ -888,14 +928,54 @@ class NativeHidReader:
         padded[: len(payload)] = payload
         return self._write_raw(handle, bytes(padded))
 
+    def _write_switch_subcmd(self, handle, subcmd: int, arg: int) -> bool:
+        """发送 Switch Pro 0x01 子命令：自适应 USB(64B) 与蓝牙(49B) 输出报告长度。"""
+        candidates = self._switch_sizes()
+        pkt_no = self._next_pkt()
+        for size in candidates:
+            pkt = bytearray(size)
+            pkt[0] = 0x01
+            pkt[1] = pkt_no
+            pkt[2:6] = SWITCH_PRO_NEUTRAL_RUMBLE
+            pkt[6:10] = SWITCH_PRO_NEUTRAL_RUMBLE
+            pkt[10] = subcmd & 0xFF
+            pkt[11] = arg & 0xFF
+            if self._write_raw(handle, bytes(pkt)):
+                self._switch_report_len = size
+                return True
+        return False
+
+    def _switch_sizes(self):
+        preferred = self._switch_report_len or (self.output_len if self.output_len >= 12 else 0)
+        preferred = preferred or (49 if self._bluetooth_path or self.transport == "hid-bt" else 64)
+        return tuple(dict.fromkeys((preferred, 49, 64)))
+
     @property
     def usb_feedback_ready(self):
-        return (self.connected and self.vid == SONY_VID and self.pid == 0x0CE6
+        return (self.connected and self.vid == SONY_VID and self.pid in DUALSENSE_PIDS
                 and self.transport == "hid-usb" and self.report_mode == REPORT_MODE_USB_FULL
                 and self.input_len == 64 and self.output_len == 48 and not self._bluetooth_path)
 
     @property
+    def dualsense_bt_feedback_ready(self) -> bool:
+        return bool(
+            self.connected and self._writable and self._is_dualsense
+            and self.transport == "hid-bt" and self.frames_received > 0
+        )
+
+    @property
+    def ds4_feedback_ready(self) -> bool:
+        return bool(
+            self.connected and self._writable
+            and self.vid == SONY_VID and self.pid in DUALSHOCK4_PIDS
+            and self.frames_received > 0
+        )
+
+    @property
     def switch_feedback_ready(self) -> bool:
+        if self._is_switch2:
+            return bool(self.connected and self._writable and self.transport == "hid-usb"
+                        and self.frames_received and self.handshake_results.get("winusb"))
         if not (self.connected and self.vid == NINTENDO_VID and self.pid in SWITCH_PRO_PIDS):
             return False
         if not self._writable:
@@ -906,20 +986,33 @@ class NativeHidReader:
 
     @property
     def feedback_ready(self) -> bool:
-        return bool(self.usb_feedback_ready or self.switch_feedback_ready)
+        return bool(
+            self.usb_feedback_ready
+            or self.dualsense_bt_feedback_ready
+            or self.ds4_feedback_ready
+            or self.switch_feedback_ready
+        )
 
     @property
     def feedback_kind(self) -> str:
         if self.usb_feedback_ready:
             return "dualsense"
+        if self.dualsense_bt_feedback_ready:
+            return "dualsense_bt"
+        if self.ds4_feedback_ready:
+            return "ds4"
         if self.switch_feedback_ready:
-            return "switch_pro"
+            return "switch2_pro" if self._is_switch2 else "switch_pro"
         return ""
 
     @property
     def feedback_name(self) -> str:
         if self.usb_feedback_ready:
             return self.name or "USB DualSense"
+        if self.dualsense_bt_feedback_ready:
+            return self.name or "蓝牙 DualSense"
+        if self.ds4_feedback_ready:
+            return self.name or "DualShock 4 无线控制器"
         if self.switch_feedback_ready:
             return self.name or "Switch Pro 控制器"
         return self.name or ""
@@ -930,7 +1023,7 @@ class NativeHidReader:
 
     @property
     def supports_triggers(self) -> bool:
-        return bool(self.usb_feedback_ready)
+        return bool(self.usb_feedback_ready or self.dualsense_bt_feedback_ready)
 
     def write_feedback(self, packet):
         with self._output_lock:
@@ -940,44 +1033,121 @@ class NativeHidReader:
             if handle is None:
                 return False
             try:
-                return self._write_raw(handle, packet)
+                ok = self._write_raw(handle, packet)
+                if ok:
+                    self.motor_error = ""
+                else:
+                    self.motor_error = "DualSense USB 反馈写入失败，请检查数据线连接"
+                return ok
+            finally:
+                self._release_handle()
+
+    def write_dualsense_bt(self, state) -> bool:
+        """Send DualSense Bluetooth output report 0x31 + CRC32 (rumble + adaptive triggers)."""
+        from .feedback_device import Output
+        from .haptics import build_bt_report
+
+        with self._output_lock:
+            if not self.dualsense_bt_feedback_ready:
+                return False
+            # Bluetooth never uses 4-channel WASAPI HD audio; force motor emulation.
+            bt_state = Output(left=state.left, right=state.right, l2=state.l2, r2=state.r2, audio=False)
+            usb_pkt = bt_state.encode()
+            seq = self._bt_seq & 0x0F
+            self._bt_seq += 1
+            payload = build_bt_report(usb_pkt[1:48], sequence=seq)
+            handle = self._acquire_handle()
+            if handle is None:
+                return False
+            try:
+                ok = self._write_raw(handle, payload)
+                if ok:
+                    self.motor_error = ""
+                else:
+                    self.motor_error = "DualSense 蓝牙反馈写入失败，请检查蓝牙连接稳定性"
+                return ok
+            finally:
+                self._release_handle()
+
+    def write_ds4_rumble(self, left: float, right: float) -> bool:
+        """Send DualShock 4 USB (0x05) or Bluetooth (0x11 + CRC32) dual-motor rumble report."""
+        from .haptics import build_ds4_bt_report, build_ds4_usb_report
+
+        with self._output_lock:
+            if not self.ds4_feedback_ready:
+                self._last_ds4_rumble = None
+                return False
+            l_norm = min(1.0, max(0.0, float(left)) / 0.45)
+            r_norm = min(1.0, max(0.0, float(right)) / 0.45)
+            target = (int(round(l_norm * 255)), int(round(r_norm * 255)))
+            if target == self._last_ds4_rumble and target == (0, 0):
+                return True
+            payload = (
+                build_ds4_bt_report(l_norm, r_norm)
+                if self.transport == "hid-bt"
+                else build_ds4_usb_report(l_norm, r_norm)
+            )
+            handle = self._acquire_handle()
+            if handle is None:
+                self._last_ds4_rumble = None
+                return False
+            try:
+                ok = self._write_raw(handle, payload)
+                if ok:
+                    self._last_ds4_rumble = target
+                    if target != (0, 0):
+                        self.motor_error = ""
+                else:
+                    self._last_ds4_rumble = None
+                    self.motor_error = "DualShock 4 震动写入失败，请检查连接"
+                return ok
             finally:
                 self._release_handle()
 
     def write_switch_rumble(self, left: float, right: float) -> bool:
-        """Send a Switch Pro HD Rumble report (0x10) scaled from Mixer [0..0.45] levels."""
+        """Send HD Rumble (0x10) or HD Rumble 2 (0x02) from mixer levels."""
         with self._output_lock:
             if not self.switch_feedback_ready:
                 self._last_switch_rumble = None
                 return False
-            # Mixer peaks at ~0.45; map cleanly into [0..0.85] safe LRA range.
-            l_amp = min(0.85, max(0.0, float(left)) / 0.45 * 0.85) if left > 0.0 else 0.0
-            r_amp = min(0.85, max(0.0, float(right)) / 0.45 * 0.85) if right > 0.0 else 0.0
-            rumble_bytes = (
-                encode_switch_hd_rumble(l_amp, high_freq=280.0, low_freq=140.0)
-                + encode_switch_hd_rumble(r_amp, high_freq=340.0, low_freq=170.0)
-            )
+            if self._is_switch2:
+                rumble_bytes = switch2.rumble_packet(left, right, 0)
+                neutral = switch2.NEUTRAL
+            else:
+                l_amp = min(.85, max(0., left) / .45 * .85)
+                r_amp = min(.85, max(0., right) / .45 * .85)
+                rumble_bytes = (
+                    encode_switch_hd_rumble(l_amp, high_freq=280.0, low_freq=140.0)
+                    + encode_switch_hd_rumble(r_amp, high_freq=340.0, low_freq=170.0)
+                )
+                neutral = SWITCH_PRO_NEUTRAL_RUMBLE * 2
             now = time.monotonic()
-            neutral = SWITCH_PRO_NEUTRAL_RUMBLE + SWITCH_PRO_NEUTRAL_RUMBLE
             if rumble_bytes == self._last_switch_rumble:
-                if rumble_bytes == neutral or (now - self._last_switch_rumble_at) < 0.15:
+                if rumble_bytes == neutral or (now - self._last_switch_rumble_at) < self.rumble_refresh:
                     return True
             handle = self._acquire_handle()
             if handle is None:
                 self._last_switch_rumble = None
                 return False
             try:
-                pkt_len = self.output_len if self.output_len >= 10 else (64 if self.transport == "hid-usb" else 49)
-                pkt = bytearray(pkt_len)
-                pkt[0] = 0x10
-                pkt[1] = self._next_pkt()
-                pkt[2:10] = rumble_bytes
-                ok = self._write_raw(handle, bytes(pkt))
+                sequence = self._next_pkt()
+                if self._is_switch2:
+                    ok = self._write_raw(handle, switch2.rumble_packet(left, right, sequence))
+                else:
+                    base = bytes((0x10, sequence)) + rumble_bytes
+                    for size in self._switch_sizes():
+                        ok = self._write_raw(handle, base.ljust(size, b"\0"))
+                        if ok:
+                            self._switch_report_len = size
+                            break
                 if ok:
                     self._last_switch_rumble = rumble_bytes
                     self._last_switch_rumble_at = now
+                    if rumble_bytes != neutral:
+                        self.motor_error = ""
                 else:
                     self._last_switch_rumble = None
+                    self.motor_error = "震动写入失败，请检查 USB 或蓝牙连接"
                 return ok
             finally:
                 self._release_handle()
@@ -985,6 +1155,10 @@ class NativeHidReader:
     def write_output(self, state) -> bool:
         if self.usb_feedback_ready:
             return self.write_feedback(state.encode())
+        if self.dualsense_bt_feedback_ready:
+            return self.write_dualsense_bt(state)
+        if self.ds4_feedback_ready:
+            return self.write_ds4_rumble(state.left, state.right)
         if self.switch_feedback_ready:
             return self.write_switch_rumble(state.left, state.right)
         return False
@@ -1099,9 +1273,13 @@ class NativeHidReader:
         return ok
 
     def clear_feedback(self) -> bool:
-        """立即关闭 DualSense 马达与自适应扳机效果。"""
+        """立即关闭握把与扳机效果。"""
         from .haptics import build_usb_report
 
+        if self.switch_feedback_ready:
+            return self.write_switch_rumble(0., 0.)
+        if self.ds4_feedback_ready:
+            return self.write_ds4_rumble(0., 0.)
         if self.usb_feedback_ready or not self.connected or self.vid != SONY_VID or self.pid not in DUALSENSE_PIDS:
             return False
         handle = self._acquire_handle()
@@ -1148,6 +1326,29 @@ class NativeHidReader:
         finally:
             self._release_handle()
 
+    def _recover_switch_full_mode(self) -> None:
+        """蓝牙 Switch Pro 停在 0x3F 简化模式时，节流地重新请求 0x30 连续完整报告与震动开关。"""
+        now = time.monotonic()
+        if self._last_recovery_at and now - self._last_recovery_at < RECOVERY_COOLDOWN:
+            return
+        self._last_recovery_at = now
+        self.recovery_attempts += 1
+        handle = self._acquire_handle()
+        if handle is None:
+            return
+        try:
+            with self._output_lock:
+                ok_30 = self._write_switch_subcmd(handle, 0x03, 0x30)
+                ok_48 = self._write_switch_subcmd(handle, 0x48, 0x01)
+                self._last_switch_rumble = None
+            with self._lock:
+                if ok_30:
+                    self.handshake_results["03-30"] = True
+                if ok_48:
+                    self.handshake_results["48-01"] = True
+        finally:
+            self._release_handle()
+
     def _maybe_keepalive(self) -> None:
         """蓝牙 DualSense 周期性零强度保活，减少链路回落到 0x01 简化报告。
 
@@ -1186,6 +1387,7 @@ class NativeHidReader:
             bt_simple=self._bt_simple_expected(rid),
         )
         recover = False
+        recover_switch = False
         with self._lock:
             if parsed is not None:
                 reading, battery = parsed
@@ -1197,8 +1399,22 @@ class NativeHidReader:
                     # 蓝牙简化模式同样要按 hid-bt 发 output report，否则
                     # 少了 0x31 头与 CRC32，保活 / 恢复包设备根本不认。
                     self.transport = "hid-bt" if mode == REPORT_MODE_BT_SIMPLE else "hid-usb"
-                elif rid == 0x30:
-                    self.transport = "hid-usb"
+                elif self._is_switch2:
+                    self.transport = "hid-bt" if self._bluetooth_path else "hid-usb"
+                elif rid in (0x30, 0x3F):
+                    if rid == 0x3F:
+                        self._seen_bt_full = True
+                    self.transport = (
+                        "hid-bt"
+                        if (
+                            self._bluetooth_path
+                            or self._seen_bt_full
+                            or rid == 0x3F
+                            or self.input_len == 49
+                            or self.output_len == 49
+                        )
+                        else "hid-usb"
+                    )
                 self.frames_received += 1
                 self.last_report_id = rid
                 reading.data_ok = True
@@ -1213,6 +1429,12 @@ class NativeHidReader:
                 if battery is not None:
                     self.battery = battery
                 recover = mode == REPORT_MODE_BT_SIMPLE and self._is_dualsense
+                recover_switch = (
+                    rid == 0x3F
+                    and self._writable
+                    and self.vid == NINTENDO_VID
+                    and self.pid in SWITCH_PRO_PIDS
+                )
             else:
                 # 设备在线但报告格式不被解析（蓝牙 Pro / 新型号协议），
                 # 记下报文 ID，界面可直接告诉用户「卡在哪一帧」。
@@ -1220,6 +1442,8 @@ class NativeHidReader:
                 self.unsupported_reports[rid] = self.unsupported_reports.get(rid, 0) + 1
         if recover:
             self._recover_full_report()
+        elif recover_switch:
+            self._recover_switch_full_mode()
 
     def _loop(self) -> None:
         kernel32 = self._k32()
@@ -1232,6 +1456,11 @@ class NativeHidReader:
             return
         buf = ctypes.create_string_buffer(128)
         try:
+            if self._is_switch2 and not self._bluetooth_path:
+                # Keep WinUSB timeouts off the mapping thread and out of the device lock.
+                ready = switch2.start_usb(self.path, kernel32, self._stop)
+                with self._lock:
+                    self.handshake_results["winusb"] = ready
             while not self._stop.is_set():
                 self._maybe_keepalive()
                 handle = self._acquire_handle()
@@ -1254,7 +1483,7 @@ class NativeHidReader:
                     if not ok:
                         err = self._get_last_error()
                         if err == ERROR_IO_PENDING:
-                            wait = kernel32.WaitForSingleObject(event, 120)
+                            wait = kernel32.WaitForSingleObject(event, READ_WAIT_MS)
                             if wait == WAIT_OBJECT_0:
                                 if not kernel32.GetOverlappedResult(
                                     handle, ctypes.byref(ov), ctypes.byref(read_bytes), False
@@ -1345,9 +1574,15 @@ class NativeHidReader:
                 # connected=False 整帧丢弃输入并清空状态，形成永久静默。
                 return self._neutral_reading(frames=0)
             # 有过有效帧，但距最后一帧已超过有效期 → 旧按键/摇杆必须释放。
+            # Switch Pro 蓝牙 0x3F 简化模式只在状态变化时发包，采用更长有效期防止静置误判过期。
+            stale_limit = (
+                HID_BT_SIMPLE_SWITCH_STALE_SECONDS
+                if self.last_report_id == 0x3F
+                else HID_INPUT_STALE_SECONDS
+            )
             stale = (
                 self._last_valid_at > 0.0
-                and time.monotonic() - self._last_valid_at >= HID_INPUT_STALE_SECONDS
+                and time.monotonic() - self._last_valid_at >= stale_limit
             )
             if stale:
                 return self._neutral_reading(frames=self.frames_received)
@@ -1355,6 +1590,12 @@ class NativeHidReader:
 
     def close(self) -> None:
         self._stop.set()
+        if self.switch_feedback_ready and self._last_switch_rumble is not None:
+            self.clear_feedback()
+        elif self.ds4_feedback_ready and self._last_ds4_rumble not in (None, (0, 0)):
+            self.write_ds4_rumble(0., 0.)
+        elif self.dualsense_bt_feedback_ready:
+            self.clear_feedback()
         with self._handle_lock:
             self._closing = True
             self.connected = False

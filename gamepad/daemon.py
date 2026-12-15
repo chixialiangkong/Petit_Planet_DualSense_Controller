@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import math
 import sys
 from dataclasses import replace
 import threading
 import time
 
 from .bindings import ACTION_CATALOG, ACTIONS_BY_ID, BindingStore, ChordResolver
-from .devices import GamepadManager, list_hid_pads
+from .devices import GamepadManager, clear_hid_meta_cache, list_hid_pads
 from .engine import Command, ConfigStore, Engine, EngineConfig
 from .frame_input import (
     CLICK_SUPPRESS_WINDOW as CLICK_SUPPRESS_WINDOW,
@@ -18,6 +19,7 @@ from .frame_input import (
     plan_frame_input,
 )
 from .haptic_config import HapticStore
+from .feedback_device import describe_device_capabilities
 from .feedback_service import FeedbackService
 from .haptic_runtime import HapticRuntime
 from .hid_native import DUALSENSE_PIDS, SONY_VID
@@ -60,7 +62,7 @@ _IGNORED_PHYSICAL_VKS = frozenset({
 RESCAN_INTERVAL = 1.2
 STATUS_INTERVAL = 0.35  # 前台窗口 / 权限诊断刷新间隔（P1-2 后由后台线程负责）
 CAPTURE_TIMEOUT = 30.0
-DISCONNECT_GRACE_FRAMES = 3  # 连续 3 帧读不到才松手，容忍蓝牙/USB 瞬时丢帧
+DISCONNECT_GRACE_FRAMES = 15  # 连续 15 帧（~125ms）读不到才松手，容忍蓝牙跳频 / 2.4G 无线瞬时重传
 
 # P1-1：单帧位移最多补 2 帧的时间。旧逻辑把 dt 裁到 50ms（约 6 帧），
 # 一次长卡顿后满摇杆会一次性灌入 1500*0.05=75px，视角猛跳一下；
@@ -646,6 +648,7 @@ class Daemon:
             return False
 
     def force_rescan(self) -> list[dict]:
+        clear_hid_meta_cache()
         with self._op_lock:
             self._rescan_at = 0.0
             self._rescan(time.monotonic())
@@ -666,24 +669,28 @@ class Daemon:
             device = self._device()
             if device is None:
                 return False, "请先连接支持震动的实体手柄", False
-            if self._is_dualsense(device):
-                if not self.feedback:
-                    return False, "触觉服务未运行", False
+            if device.transport == "xinput" and not device.connected:
+                return False, "XInput 手柄已断开，请重新连接", True
+            native_switch = device.native_hid and device.kind == Kind.SWITCH
+            native_sony = device.native_hid and device.kind == Kind.PLAYSTATION
+            if self._is_dualsense(device) or native_sony or device.transport == "xinput" or native_switch:
+                if self.manager.feedback_reader(device) is None:
+                    if native_switch:
+                        if device.pid == 0x2069:
+                            return False, "Switch 2 Pro 震动未就绪，请检查 USB 数据线和 WinUSB 初始化状态", True
+                        return False, "Switch Pro 震动未就绪，请检查连接和震动握手状态", True
+                    caps = describe_device_capabilities(device, None)
+                    return False, caps.hint or "手柄震动通道尚未就绪，请重新插拔或刷新设备", True
+                if self.feedback is None or not self.feedback.worker.is_alive():
+                    return False, "触觉服务未运行，请重新启动 PetitPad", True
                 try:
                     self.feedback.command("rumble", dict(strength=strength, duration=duration))
                     return True, "", False
                 except ValueError as exc:
                     return False, str(exc), True
-            if (
-                self.feedback is not None
-                and self.feedback.worker.is_alive()
-                and self.manager.feedback_reader(device) is not None
-            ):
-                try:
-                    self.feedback.command("rumble", dict(strength=strength, duration=duration))
-                    return True, "", False
-                except ValueError as exc:
-                    return False, str(exc), True
+            caps = describe_device_capabilities(device, None)
+            if not caps.rumble_supported:
+                return False, caps.hint or "当前手柄不支持震动", True
             ok = self.manager.rumble(device, strength=strength, duration=duration)
             return ok, ("" if ok else "当前手柄不支持震动"), False
 
@@ -1084,6 +1091,8 @@ class Daemon:
             self._was_capturing = capturing
             device = self._device()
             if device is None or not self.enabled:
+                if self.feedback is not None:
+                    self.feedback.set_connected_device(device, gstat)
                 self._invalidate_held_keys_locked()
                 self._release_outputs_locked()
                 self.hub.publish(
@@ -1108,15 +1117,17 @@ class Daemon:
 
             reading = self.manager.read(device)
             if not reading.connected:
-                if self.feedback is not None:
-                    self.feedback.invalidate()
-                # 蓝牙/USB 偶尔只丢一帧，立刻松手会让玩家感觉「断连」和按键卡住。
+                # 瞬时丢帧期间立即停止右摇杆惯性，但在蓝牙/无线宽限窗口（~125ms）内保持组合键、
+                # 鼠标模式、右摇杆滤波状态与触觉连接不中断，消除偶发跳频引起的视角猛跳与乱键。
+                self.sink.set_look_velocity(0.0, 0.0)
                 self._disconnect_frames += 1
                 if self._disconnect_frames >= DISCONNECT_GRACE_FRAMES:
+                    if self.feedback is not None:
+                        self.feedback.invalidate()
                     self._invalidate_held_keys_locked()
+                    self._reset_pipeline_locked()
                 else:
                     self._release_outputs_locked()
-                self._reset_pipeline_locked()
                 self.hub.publish(
                     enabled=self.enabled,
                     device=device.as_dict(),
@@ -1374,10 +1385,16 @@ class Daemon:
                 reader = self.manager.feedback_reader(device)
                 if reader is not None:
                     actions = frozenset(held | frame_input["tapped_actions"]) if sent and self.sink.last_send_ok else frozenset()
+                    move_mag = min(1.0, math.hypot(frame_input["move_x"], frame_input["move_y"]))
                     moving = max(abs(frame_input["move_x"]), abs(frame_input["move_y"])) > MOVE_THRESHOLD
-                    self.feedback.publish(reader, gstat, actions, moving and sent and self.sink.last_send_ok,
-                                          self._build_mode, menu)
+                    self.feedback.publish(
+                        reader, gstat, actions, moving and sent and self.sink.last_send_ok,
+                        self._build_mode, menu,
+                        move_mag=move_mag if (sent and self.sink.last_send_ok) else 0.0,
+                        device=device,
+                    )
                 else:
+                    self.feedback.set_connected_device(device, gstat)
                     self.feedback.invalidate()
 
             self.input_mode.note_controller_reading(reading, now=now)
@@ -1461,6 +1478,8 @@ class Daemon:
             menu_thread.start()
 
         with _high_res_timer():
+            if not stop.is_set():
+                self.sink.start_look_pacer()
             next_tick = time.monotonic()
             last = next_tick
             try:
@@ -1518,6 +1537,7 @@ class Daemon:
                     if after - next_tick > self.interval * 2.0:
                         next_tick = after
             finally:
+                self.sink.stop_look_pacer()
                 bg_stop.set()
                 self._bg_monitor_active = False
                 if bg_thread is not None and bg_thread.is_alive():
