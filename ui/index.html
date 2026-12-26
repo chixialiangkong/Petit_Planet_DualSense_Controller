@@ -325,7 +325,7 @@
           <details class="fold-note">
             <summary>查看建造模式操作说明</summary>
             <p>
-              按 Y/△ 打开星球建设时会自动进入建造键位层，长按 B（发 Esc）自动退出；长按十字键←保留为手动切换/纠偏开关。三组工具（道路/印花、河流、山体）统一用十字键点按
+              按 Y/△ 打开星球建设时进入建造键位层，短按 B 或在游戏前台按 Esc 退出。点击游戏窗口顶部两角的返回或关闭按钮也会退出。若界面和键位不一致，可单独长按十字键←切换。普通模式下按↓使用便携餐食，建造模式下按↓选择工具。三组工具（道路/印花、河流、山体）统一用十字键点按
               ↑=工具1、↓=工具2、→=工具3，点按 RB 循环切换当前组（徽章显示），只有当前组的工具键生效；
               长按↑=旋转印花、短按↑=工具1，X/□=回收物品，Y/△=找角度。RB+↑/↓=滚轮推拉远近、RB+LT 撤销、RB+RT 重做。
               其余键位自动继承普通方案，下方键位仅作用于建造模式，点击可改键并单独保存。
@@ -481,7 +481,7 @@
               </div>
             </div>
             <p>
-              短按 B / ○ 在 3D 探索态会自动先按住 Alt 解锁光标再点击并松开 Alt；坐标按窗口高度从右上角锚定，更换屏幕比例或分辨率后也可随时一键重新拾取并自动保存到 <code>config.json</code>。
+              长按 B / ○ 满 0.35 秒，在 3D 探索态会自动先按住 Alt 解锁光标再点击并松开 Alt；坐标按窗口高度从右上角锚定，更换屏幕比例或分辨率后也可随时一键重新拾取并自动保存到 <code>config.json</code>。
             </p>
           </details>
 
@@ -503,14 +503,22 @@
               <input type="checkbox" id="cfgSuppressClick" checked>
             </label>
             <label class="check-row">
-              <span>对话和背包导航（Windows）</span>
+              <span>光标可见时允许 A 键点击 2D 界面（默认关，防误点 HUD）</span>
+              <input type="checkbox" id="cfgAllowCursorClick">
+            </label>
+            <label class="check-row">
+              <span>对话确认（默认开启） · 十字键选择，A / × 确认</span>
+              <input type="checkbox" id="cfgDialogNavigation" checked>
+            </label>
+            <label class="check-row">
+              <span>背包导航（Windows）</span>
               <input type="checkbox" id="cfgMenuNavigation">
             </label>
             <p id="cfgMenuNavHint" class="inline-alert" style="display:none">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M8 2.2 14.3 13H1.7L8 2.2Z"/><path d="M8 6.4v3.1M8 11.4h.01"/>
               </svg>
-              <span>当前构建未包含截屏识别模块，此开关暂不生效。</span>
+              <span>当前构建未包含截屏识别模块，对话确认和背包导航不可用。</span>
             </p>
             <label class="check-row">
               <span>任意窗口测试模式</span>
@@ -524,7 +532,7 @@
               <strong>光标与 Alt 热键：</strong>触控板「鼠标模式」下会按住 Alt，若与微信截图 <code>Alt+A</code> 等全局热键冲突，可调整截图键或关闭此开关（全局 <code>RS/R3</code> 鼠标模式独立开关）。聊天 Enter 前已自动临时释放 Alt，避免误切全屏。
             </p>
             <p>
-              <strong>A 键点击抑制：</strong>游戏内鼠标左键即使用工具，开启后 <code>RT</code> 或 <code>F</code> 交互生效时按 A 只发 <code>F</code> + <code>空格</code>，不再挤掉配肥或跳跃；背包/对话框确认走独立链路不受影响。
+              <strong>A 键点击抑制与光标兼容：</strong>游戏内鼠标左键即使用工具，正常探索时按 A 只发 <code>F</code> + <code>空格</code>，默认不再凭 Windows 系统光标可见就绕过保护（避免无边框/叠加层误点聊天框等 HUD）。若需点击 2D 界面，推荐按 <code>RS/R3</code> 进入鼠标模式或开启菜单导航；如确认本机光标状态可靠，也可手动开启「光标可见时允许 A 键点击 2D 界面」（仅在站立静止且未持工具时生效）。
             </p>
             <p>
               <strong>对话和背包导航：</strong>用十字键移动、确认键选择；背包顶/底行可继续滚动，最右列再按右进分类栏，物品详情支持十字键或数字键定位。
@@ -560,6 +568,25 @@
           <div class="action-list" id="deviceList"></div>
         </section>
 
+        <section class="insp-section" id="winmmPanel" hidden>
+          <div class="sec-head"><span>DirectInput 摇杆校准</span></div>
+          <p class="hint-micro" id="winmmStatus"></p>
+          <p class="hint-micro">按 F8 暂停映射，松开双摇杆半秒后校准。完成后按 F8 恢复。</p>
+          <label class="proto-row">右摇杆横轴 / 纵轴
+            <select id="winmmLayout"></select>
+          </label>
+          <div class="wheel-btns">
+            <button type="button" class="btn-ghost btn-sm" id="winmmCenter">校准中心</button>
+            <button type="button" class="btn-ghost btn-sm" id="winmmReset">恢复自动布局和默认中心</button>
+          </div>
+          <div id="winmmMessage" role="status" class="hint-micro"></div>
+          <details class="fold-note">
+            <summary>查看原始轴值、范围和中心</summary>
+            <p class="hint-micro">分别左右、上下推动右摇杆，按数值发生变化的轴选择布局。未确认的轴不会驱动鼠标。</p>
+            <pre id="winmmRaw"></pre>
+          </details>
+        </section>
+
         <section class="insp-section">
           <div class="sec-head">
             <span>控制链路状态</span>
@@ -567,9 +594,22 @@
           </div>
           <div class="proto-list">
             <div class="proto-row"><span>游戏窗口</span><code id="diagGame">未检测到</code></div>
+            <div class="proto-row"><span>连接与读取状态</span><code id="diagConnStatus">未连接</code></div>
             <div class="proto-row"><span>手柄数据帧</span><code id="diagFrames">等待设备</code></div>
             <div class="proto-row"><span>运行权限</span><code id="diagAdmin">普通权限</code></div>
-            <div class="proto-row"><span>输入送达 (UIPI)</span><code id="diagSend">就绪</code></div>
+            <div class="proto-row"><span>输入发送</span><code id="diagSend">等待读取</code></div>
+            <div class="proto-row" id="sendStatsRow" hidden><span>本次运行 · Windows 接收 / 失败</span><code id="sendStats"></code></div>
+            <div class="proto-row"><span>映射实例互斥</span><code id="diagInstance">单实例正常</code></div>
+          </div>
+
+          <div class="hint-micro" style="margin-top:6px">关闭工作台窗口后，后台手柄映射将继续运行；如需完全结束请点「完全退出」或右键系统托盘图标。</div>
+          <div class="wheel-bar" style="margin-top:8px">
+            <div class="inline-telemetry" id="diagExportHint">脱敏诊断日志（含采样/视角/震动/自动恢复遥测）</div>
+            <div class="wheel-btns">
+              <button type="button" class="btn-ghost btn-sm" id="restartServiceBtn">重启映射服务</button>
+              <button type="button" class="btn-ghost btn-sm" id="exportDiagBtn">一键导出诊断日志</button>
+              <button type="button" class="btn-ghost btn-sm" id="exitAppBtn">完全退出</button>
+            </div>
           </div>
 
           <details class="fold-note">
@@ -584,6 +624,26 @@
             </div>
           </details>
         </section>
+
+        <section class="insp-section" id="inputTraceSection">
+          <div class="sec-head">
+            <span>输入事件追踪诊断</span>
+            <span id="inputTraceStatus">已关闭</span>
+          </div>
+          <label class="check-row">
+            <span>开启按键与键鼠输出追踪（仅记录 PetitPad 自身事件）</span>
+            <input type="checkbox" id="inputTraceToggle">
+          </label>
+          <div class="wheel-bar" style="margin-top:8px">
+            <div class="inline-telemetry" id="inputTraceStats">Enter 0 · 左键点击 0 · 拦截 0</div>
+            <div class="wheel-btns">
+              <button type="button" class="btn-ghost btn-sm" id="inputTraceCopy">复制脱敏报告</button>
+              <button type="button" class="btn-ghost btn-sm" id="inputTraceClear">清空</button>
+            </div>
+          </div>
+          <div class="hint-micro" id="inputTraceVerdict" style="margin-top:6px">默认关闭零开销；开启后在游戏内复现按 A / RT 即可区分 Enter、鼠标左键与多实例问题（不记录物理键盘输入、聊天文本、路径与序列号）。</div>
+          <pre id="inputTraceLog" style="margin-top:8px;max-height:220px;overflow:auto;font-size:11px;line-height:1.45;padding:8px;border-radius:8px;background:rgba(15,35,66,0.05);white-space:pre-wrap;word-break:break-word;display:none"></pre>
+        </section>
       </div>
 
       <!-- 页签 4：完整按键布局说明（随当前绑定实时更新） -->
@@ -594,7 +654,7 @@
             <div class="keymap-group">
               <h2>面键 A / B / X / Y</h2>
               <div class="km-row"><span class="km-key">A / ×</span><span class="km-desc"><b>交互 F + 翻越 Space + 左键确认</b><em> · LB+A 撒种 2</em></span></div>
-              <div class="km-row"><span class="km-key">B / ○</span><span class="km-desc"><b>短按场景按钮 / 长按手机 Esc</b><em> · LB+B 浇水 3</em></span></div>
+              <div class="km-row"><span class="km-key">B / ○</span><span class="km-desc"><b>短按返回、关闭界面或呼出手机 Esc / 长按场景按钮</b><em> · LB+B 浇水 3</em></span></div>
               <div class="km-row"><span class="km-key">X / □</span><span class="km-desc"><b>背包 E</b><em> · LB+X 挖土 1</em></span></div>
               <div class="km-row"><span class="km-key">Y / △</span><span class="km-desc"><b>星球建设 K</b><em> · LB+Y 聊天 Enter</em></span></div>
             </div>
@@ -624,10 +684,10 @@
           <details class="fold-note">
             <summary>查看叠加与长短按防误触规则</summary>
             <div class="layout-notes">
-              <p><b>A / × 三动作叠加：</b>交互 F + 翻越 Space + 确认点击同帧发出，由游戏按状态响应。</p>
+              <p><b>A / × 确认：</b>探索时交互、跳跃。识别到对话选项或黄色继续提示时，仅点击确认。RT / R2 使用工具。</p>
               <p><b>RB / R1 一键三态：</b>短按 = 星海 F3；长按（≥0.35s）= 慢走 LeftCtrl；+十字键↑/↓ = 滚轮（慢走与 F3 自动让位）。</p>
               <p><b>十字键 ↑ 长短分流：</b>短按 = 地图 M，长按 = 表情动作 Q。</p>
-              <p><b>十字键原生功能：</b>在任意界面保持上表原生功能，光标仅在进入 R3 或触控板鼠标模式时显现。</p>
+              <p><b>十字键原生功能：</b>对话和背包导航生效时用来选择，其他时候保持上表功能。</p>
             </div>
           </details>
         </section>

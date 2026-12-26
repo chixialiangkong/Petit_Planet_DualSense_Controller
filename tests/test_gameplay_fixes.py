@@ -1,5 +1,5 @@
 """Regression tests for the 4 live gameplay fixes:
-1. B/O short-press Alt-unlock state machine in 3D cursor-locked mode + v2->v3 close_ui conflict cleanup.
+1. B/O long-press Alt-unlock state machine in 3D cursor-locked mode + v2->v3 close_ui conflict cleanup.
 2. Right-edge height-anchored multi-aspect-ratio context button positioning + cursor calibration.
 3. Y/Triangle (planet_build -> K) automatic build-mode sync + Esc/phone exit sync.
 4. Right-stick radial deadzone, nonlinear response curve, and low-latency EMA smoothing.
@@ -107,7 +107,8 @@ class GameplayFixesTests(unittest.TestCase):
             self.assertFalse(any(e[0] == "move" for e in events))
             self.assertFalse(any(e[0] == "mouse" for e in events))
 
-            # Frame 2 (t=1.060, after Alt wait): moves mouse to right-edge height-anchored target & clicks left!
+            # The game has unlocked the cursor after Alt.
+            sink.cursor_visible.return_value = True
             sink.apply_actions(
                 move_x=0, move_y=0, look_x=0, look_y=0,
                 held_actions=frozenset(), tapped_actions=frozenset(),
@@ -443,7 +444,7 @@ class GameplayFixesTests(unittest.TestCase):
                 self.assertNotIn((sm.VK["SPACE"], True), key_events)
                 self.assertNotIn((sm.VK["W"], True), key_events)
 
-                # Short-press B (east) in mouse mode -> sends Esc ONLY (never teleports cursor / swings tool)
+                # Mouse mode accepts a short Esc and suppresses a long scene click.
                 key_events.clear()
                 mouse_events.clear()
                 clock.return_value = 20.10
@@ -453,9 +454,18 @@ class GameplayFixesTests(unittest.TestCase):
                 daemon.manager.read = lambda _d: Reading(connected=True)
                 daemon.step(1 / 120)
                 self.assertIn((sm.VK["ESC"], True), key_events)
+                self.assertIsNone(daemon.sink._context_alt_job)
+                clock.return_value = 20.20
+                daemon.manager.read = lambda _d: Reading(connected=True, pressed=frozenset({Button.EAST}))
+                daemon.step(1 / 120)
+                clock.return_value = 20.60
+                daemon.step(1 / 120)
+                self.assertEqual(key_events.count((sm.VK["ESC"], True)), 1)
                 self.assertNotIn(("left", True), mouse_events)
 
     def test_2d_cursor_visible_allows_a_confirm_while_3d_keeps_f_and_space_no_tool_swing(self) -> None:
+        self.enterContext(mock.patch.object(sm, "cursor_pos", return_value=(320, 240)))
+        self.enterContext(mock.patch.object(sm.InputSink, "_foreground_hwnd", return_value=42))
         with tempfile.TemporaryDirectory() as tmp:
             daemon, _dev = self._make_daemon(Path(tmp), dualsense=False)
             key_events: list[tuple[int, bool]] = []
@@ -464,9 +474,12 @@ class GameplayFixesTests(unittest.TestCase):
             daemon.sink._mouse_button = lambda which, down: (mouse_events.append((which, down)), True)[1]
             daemon.sink._move = lambda dx, dy: True
 
-            # 1) 3D exploration (cursor hidden): A sends F + Space together, NEVER swings tool (mouse_left)
+            # 1) Default strict mode (allow_cursor_visible_a_click=False):
+            #    Even when Windows GetCursorInfo reports cursor visible during exploration,
+            #    A sends F + Space ONLY and NEVER bypasses ClickSuppressor to fire mouse_left!
+            self.assertFalse(daemon.engine.config.allow_cursor_visible_a_click)
             with mock.patch("gamepad.daemon.USER32", object()), \
-                    mock.patch.object(daemon.sink, "cursor_visible", return_value=False), \
+                    mock.patch.object(daemon.sink, "cursor_visible", return_value=True), \
                     mock.patch("gamepad.daemon.time.monotonic", return_value=30.0):
                 daemon.manager.read = lambda _d: Reading(connected=True, pressed=frozenset({Button.SOUTH}))
                 daemon.step(1 / 120)
@@ -481,16 +494,32 @@ class GameplayFixesTests(unittest.TestCase):
                 daemon.manager.read = lambda _d: Reading(connected=True)
                 daemon.step(1 / 120)
 
-            # 2) 2D UI (cursor visible, RT not held): A confirms with mouse_left immediately!
+            # 2) Opt-in compatibility mode (allow_cursor_visible_a_click=True) while standing still:
+            #    cursor hidden -> still F + Space only; cursor visible -> A confirms with mouse_left.
+            daemon.engine.config.allow_cursor_visible_a_click = True
+            mouse_events.clear()
+            with mock.patch("gamepad.daemon.USER32", object()), \
+                    mock.patch.object(daemon.sink, "cursor_visible", return_value=False), \
+                    mock.patch("gamepad.daemon.time.monotonic", return_value=30.2):
+                daemon.manager.read = lambda _d: Reading(connected=True, pressed=frozenset({Button.SOUTH}))
+                daemon.step(1 / 120)
+                self.assertNotIn(("left", True), mouse_events)
+
+            with mock.patch("gamepad.daemon.USER32", object()), \
+                    mock.patch.object(daemon.sink, "cursor_visible", return_value=True), \
+                    mock.patch("gamepad.daemon.time.monotonic", return_value=30.3):
+                daemon.manager.read = lambda _d: Reading(connected=True)
+                daemon.step(1 / 120)
+
             mouse_events.clear()
             with mock.patch("gamepad.daemon.USER32", object()), \
                     mock.patch.object(daemon.sink, "cursor_visible", return_value=True), \
-                    mock.patch("gamepad.daemon.time.monotonic", return_value=30.2):
+                    mock.patch("gamepad.daemon.time.monotonic", return_value=30.4):
                 daemon.manager.read = lambda _d: Reading(connected=True, pressed=frozenset({Button.SOUTH}))
                 daemon.step(1 / 120)
                 self.assertIn(("left", True), mouse_events)
 
-    def test_short_b_sends_esc_and_exits_build_long_b_triggers_context_button_once(self) -> None:
+    def test_short_b_sends_one_esc_and_exits_build_long_b_clicks_scene_once(self) -> None:
         from gamepad.bindings import LONG_PRESS_SECONDS
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -503,29 +532,35 @@ class GameplayFixesTests(unittest.TestCase):
             daemon.sink._click_context_button = lambda **kw: ctx_calls.append(float(kw.get("ts") or 0.0))
 
             with mock.patch("gamepad.daemon.time.monotonic") as clock:
-                # Build mode + short-press B -> sends Esc AND exits build mode, zero context clicks!
-                daemon._build_mode = True
-                clock.return_value = 40.00
-                daemon.manager.read = lambda _d: Reading(connected=True, pressed=frozenset({Button.EAST}))
-                daemon.step(1 / 120)
-                clock.return_value = 40.08
-                daemon.manager.read = lambda _d: Reading(connected=True)
-                daemon.step(1 / 120)
-                self.assertIn((sm.VK["ESC"], True), key_events)
-                self.assertFalse(daemon._build_mode)
-                self.assertEqual(ctx_calls, [])
+                def step(ts, down):
+                    clock.return_value = ts
+                    pressed = frozenset({Button.EAST}) if down else frozenset()
+                    daemon.manager.read = lambda _d: Reading(connected=True, pressed=pressed)
+                    daemon.step(1 / 120)
 
-                # Exploration + long-press B (>=0.35s) held across multiple frames -> clicks context button ONCE!
-                key_events.clear()
-                clock.return_value = 41.00
-                daemon.manager.read = lambda _d: Reading(connected=True, pressed=frozenset({Button.EAST}))
-                daemon.step(1 / 120)
-                clock.return_value = 41.00 + LONG_PRESS_SECONDS + 0.02
-                daemon.step(1 / 120)
-                clock.return_value = 41.00 + LONG_PRESS_SECONDS + 0.06
-                daemon.step(1 / 120)
-                self.assertEqual(len(ctx_calls), 1)
+                daemon._build_mode = True
+                step(40.0, True)
+                step(40.4, True)
+                step(40.5, False)
+                self.assertTrue(daemon._build_mode)
                 self.assertNotIn((sm.VK["ESC"], True), key_events)
+                self.assertEqual(ctx_calls, [])
+                step(41.0, True)
+                step(41.08, False)
+                self.assertFalse(daemon._build_mode)
+                self.assertEqual(key_events.count((sm.VK["ESC"], True)), 1)
+                step(41.5, False)
+                step(42.0, True)
+                step(42.1, False)
+                self.assertEqual(ctx_calls, [])
+                self.assertEqual(key_events.count((sm.VK["ESC"], True)), 2)
+                step(43.0, True)
+                step(43.0 + LONG_PRESS_SECONDS + .01, True)
+                self.assertEqual(len(ctx_calls), 1)
+                step(43.7, True)
+                step(44.0, False)
+                self.assertEqual(key_events.count((sm.VK["ESC"], True)), 2)
+                self.assertEqual(len(ctx_calls), 1)
 
     def test_show_mouse_respects_custom_rebind_and_build_tool_4_stays_active_in_all_groups(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

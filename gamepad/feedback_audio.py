@@ -123,6 +123,16 @@ class Audio:
     def __init__(self):
         lib = self.lib = c.CDLL(str(DLL))
         lib.pp_open.restype = Ptr
+        # Optional split-DSP ABI (PetitPad v2.0.6+): separates ambient bed from
+        # footstep accent. Older DLLs don't export these; Signal falls back safely.
+        for name, args in {
+            "process_split": [PCM, Block, Block, Ptr, Ptr, Ptr],
+            "mix_channels_split": [Block, Block, Block, F, F, F, Ptr, F, F],
+        }.items():
+            fn = getattr(lib, "pp_" + name, None)
+            if fn is not None:
+                fn.argtypes = args
+                fn.restype = None
         for name, args in {
             "close": [], "stop_render": [], "stop_capture": [], "capture": [c.c_uint],
             "endpoint": [c.c_wchar_p, c.c_wchar_p, Stats, c.c_int],

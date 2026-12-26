@@ -12,7 +12,7 @@ const DEFAULT_ACTIONS = [
   {id:"confirm_click", name:"确认点击", group:"core", key_label:"鼠标左键", mode:"tap", default_chord:"south"},
   {id:"vault", name:"翻越 / 跳跃", group:"core", key_label:"Space", mode:"hold", default_chord:"south"},
   {id:"close_ui", name:"关闭当前界面 / 返回 / 手机", group:"core", key_label:"Esc", mode:"tap", default_chord:"east"},
-  {id:"context_exit", name:"场景按钮（长按 B）", group:"core", key_label:"右上角按钮", mode:"long", default_chord:"east"},
+  {id:"context_exit", name:"场景按钮", group:"core", key_label:"右上角按钮", mode:"long", default_chord:"east"},
   {id:"slow_walk", name:"慢走（按住 RB）", group:"core", key_label:"LeftCtrl", mode:"long", default_chord:"r1"},
   {id:"meal", name:"便携餐食", group:"core", key_label:"Z", mode:"hold", default_chord:"dpad_down"},
   {id:"show_mouse", name:"鼠标模式", group:"core", key_label:"鼠标", mode:"tap", default_chord:"r3"},
@@ -438,7 +438,7 @@ let config = {
   context_button_right_h: 0.6048, context_button_top_h: 0.035,
   touchpad_sensitivity: 1.0,
   invert_y: false, nintendo_confirm_east: false, target_any_window: false, auto_alt_mouse_mode: true,
-  suppress_click_while_tool: true, menu_navigation: false
+  suppress_click_while_tool: true, dialog_navigation: true, menu_navigation: false
 };
 // 截屏识别模块是否随包提供：由后端 menu_nav_available 下发，空壳构建为 false。
 let menuNavAvailable = true;
@@ -564,11 +564,19 @@ function effectiveBuildBindings(){
   return {...bindings, ...buildOverrides};
 }
 
+function bindingModeLabel(spec, chord){
+  const labels = {hold:"按住", long:"长按", tap:"点按"};
+  const modes = (chord || spec.default_chord || "").split("|").map(key =>
+    spec.rebound_mode && key !== spec.default_chord ? spec.rebound_mode : spec.mode
+  );
+  return [...new Set(modes)].map(mode => labels[mode] || "点按").join(" / ");
+}
+
 function renderActionLists(){
   const buildTable = effectiveBuildBindings();
   const makeRow = (spec, table) => {
     const chord = (table || bindings)[spec.id] || "";
-    const modeTxt = spec.mode === "hold" ? "按住" : spec.mode === "long" ? "长按" : "点按";
+    const modeTxt = bindingModeLabel(spec, chord);
     const isEditing = capture.actionId === spec.id;
     const isHit = activeActions.has(spec.id);
     const sharers = sharersOf(spec.id, chord, table);
@@ -621,9 +629,9 @@ const LAYOUT_NOTES = {
   interact: "与跳跃叠加在 A / ×（3D 探索不拆开，鼠标/2D 界面自动切为左键确认）",
   confirm_click: "鼠标模式及 2D 界面下按 A / × 直接左键确认；3D 探索持工具时自动防误挥",
   vault: "与交互叠加在 A / ×（3D 探索不拆开）",
-  context_exit: "长按 B（≥0.35s）单次点击右上角按钮：星海=回家、拜访星球=离开",
+  context_exit: "默认长按 B 满 0.35 秒点击右上角按钮，星海回家，拜访时离开",
   bag: "X/□ 直按=E；精准种植按住 LB 时用 RB+X 切换底部背包",
-  close_ui: "短按 B 发 Esc：关闭当前界面、取消、退出建造或呼出手机（不误用工具）",
+  close_ui: "默认短按 B 松开后发一次 Esc，关闭界面、退出建造或呼出手机",
   phone: "独立可绑定 Esc 动作，默认已由短按 B 承担",
   map: "十字键↑ 短按；长按为表情动作",
   emote: "十字键↑ 长按（≥0.35 秒）",
@@ -642,7 +650,6 @@ const LAYOUT_NOTES = {
 function renderLayoutTable(){
   const body = document.getElementById("layoutTableBody");
   if(!body) return;
-  const modeTxt = m => m === "hold" ? "按住" : m === "long" ? "长按" : "点按";
   const order = {core:0, menu:1, nav:2, build:3};
   const rows = [...actionsCatalog].sort((a,b) =>
     (order[a.group] ?? 4) - (order[b.group] ?? 4));
@@ -654,7 +661,7 @@ function renderLayoutTable(){
       <td>${a.name}${note ? `<span style="display:block;font-size:11px;color:var(--ink-3);font-weight:400;margin-top:2px">${note}</span>` : ""}</td>
       <td><code style="font-size:11.5px">${a.key_label}</code></td>
       <td>${renderChordHtml(chord)}</td>
-      <td class="lt-mode">${modeTxt(a.mode)}</td>
+      <td class="lt-mode">${bindingModeLabel(a, chord)}</td>
     </tr>`;
   }).join("");
   const cnt = document.getElementById("layoutCount");
@@ -1009,6 +1016,13 @@ function syncConfigUI(cfg){
   document.getElementById("cfgSwitchA").checked = !!config.nintendo_confirm_east;
   document.getElementById("cfgAutoAlt").checked = !!config.auto_alt_mouse_mode;
   document.getElementById("cfgSuppressClick").checked = config.suppress_click_while_tool !== false;
+  const allowCurEl = document.getElementById("cfgAllowCursorClick");
+  if(allowCurEl) allowCurEl.checked = !!config.allow_cursor_visible_a_click;
+  const dialogBox = document.getElementById("cfgDialogNavigation");
+  if(dialogBox){
+    dialogBox.disabled = workbenchApi.isAndroid || !menuNavAvailable || typeof config.dialog_navigation !== "boolean";
+    dialogBox.checked = !dialogBox.disabled && config.dialog_navigation;
+  }
   document.getElementById("cfgMenuNavigation").checked = !workbenchApi.isAndroid && menuNavAvailable && !!config.menu_navigation;
   document.getElementById("cfgMenuNavigation").disabled = workbenchApi.isAndroid || !menuNavAvailable;
   const menuNavHint = document.getElementById("cfgMenuNavHint");
@@ -1024,11 +1038,20 @@ function syncConfigUI(cfg){
   if(tg) tg.style.setProperty("--trig-mark", Math.round(config.trigger_threshold * 100) + "%");
 }
 
+function deviceConnectionLabel(d){
+  if(!d) return "未连接";
+  if(d.connection_label) return d.connection_label;
+  return transportLabel(d.transport);
+}
+
 function renderDeviceList(devices, activeId){
   const box = document.getElementById("deviceList");
   document.getElementById("devCount").textContent = devices.length + " 台";
   if(!devices.length){
-    box.innerHTML = `<div class="proto-row"><span>暂未检测到在线实体手柄</span><code>等待插入</code></div>`;
+    const idleRx = (lastState && Array.isArray(lastState.idle_receivers)) ? lastState.idle_receivers : [];
+    box.innerHTML = idleRx.length
+      ? `<div class="proto-row"><span>2.4G 无线接收器已插入，等待手柄开机</span><code>待机中</code></div>`
+      : `<div class="proto-row"><span>暂未检测到在线实体手柄</span><code>等待插入</code></div>`;
     return;
   }
   box.innerHTML = devices.map(d => {
@@ -1043,7 +1066,7 @@ function renderDeviceList(devices, activeId){
                   : d.report_mode === "bt-full" ? " · 蓝牙完整报告"
                   : d.report_mode === "usb-full" ? " · USB 完整报告" : "";
     if(modeTag) stateTag += modeTag;
-    const meta = `${transportLabel(d.transport)}${d.usb_id ? " · " + d.usb_id : ""}${domTag}${bat}${stateTag}`;
+    const meta = `${deviceConnectionLabel(d)}${d.usb_id ? " · " + d.usb_id : ""}${domTag}${bat}${stateTag}`;
     const dotCls = (noFrames || idleSlot) ? "pause" : (isActive ? "on" : "");
     return `<button type="button" class="dev-item${isActive ? " active" : ""}" data-dev-id="${d.id}">
       <span class="dev-ico">${segIcon(normalizeKind(d.kind))}</span>
@@ -1088,9 +1111,77 @@ function setTag(mode){
   text.textContent = mode === "live" ? "自动识别" : mode === "preview" ? "预览模式" : "等待手柄";
 }
 
+function sendStatus(state){
+  if(!state.enabled) return "已暂停 · F8 恢复";
+  if(!state.device) return "等待手柄连接";
+  if(state.capture_active) return "录键中 · 暂停发送";
+  if(state.data_ok === false) return "等待有效手柄数据";
+  if(!state.config?.target_any_window && (state.output_allowed ?? state.foreground) === false)
+    return "等待游戏焦点";
+  const stats = state.send_stats;
+  const labels = {look_channel:"视角移动", pointer_channel:"光标定位", left_channel:"鼠标左键",
+    right_channel:"鼠标右键", middle_channel:"鼠标中键", wheel_channel:"滚轮", key_channel:"键盘"};
+  const failed = Object.keys(labels).filter(k => stats?.[k]?.ok === false);
+  if(failed.length){
+    const hint = state.uipi_blocked ? "请检查权限" : "待重试确认";
+    return failed.map(k => labels[k]).join("、") + "发送失败 · " + hint;
+  }
+  if(state.uipi_blocked) return "请检查游戏与程序权限";
+  if(stats?.ok == null && stats?.rejected_age != null && stats.rejected_age < 3)
+    return "近期发送失败 · 错误码 " + stats.error;
+  if(state.send_ok === false) return "上次发送失败";
+  if(state.config?.target_any_window) return "全窗口测试中";
+  return "映射就绪";
+}
+
+function renderWinmmAxes(state){
+  const panel = document.getElementById("winmmPanel");
+  if(!panel) return;
+  const axes = state.device?.transport === "winmm" && state.reading?.winmm_axes;
+  panel.hidden = !axes;
+  if(!axes) return;
+  const layout = document.getElementById("winmmLayout");
+  const message = document.getElementById("winmmMessage");
+  if(panel.dataset.token !== axes.token){
+    panel.dataset.token = axes.token;
+    message.textContent = "";
+    layout.replaceChildren(new Option("自动识别", "auto"), new Option("禁用右摇杆", "off"));
+    for(const pair of axes.options) layout.add(new Option(pair.split("").join(" / "), pair));
+  }
+  const submit = async op => {
+    if(panel.dataset.busy) return;
+    panel.dataset.busy = "1";
+    const controls = panel.querySelectorAll("button,select");
+    controls.forEach(c => c.disabled = true);
+    try{
+      const result = await workbenchApi.post("/api/winmm/axes", {
+        device:state.device.id, token:axes.token, op, layout:layout.value
+      });
+      if(panel.dataset.token !== axes.token) return;
+      message.textContent = result?.ok ? "已保存，请松开摇杆回中。" : result?.error || "提交失败，请重试。";
+      if(!result?.ok) layout.value = axes.layout;
+    }finally{
+      delete panel.dataset.busy;
+      controls.forEach(c => c.disabled = false);
+    }
+  };
+  if(!panel.dataset.busy && layout.value !== axes.layout) layout.value = axes.layout;
+  layout.onchange = () => submit("layout");
+  document.getElementById("winmmCenter").onclick = () => submit("calibrate");
+  document.getElementById("winmmReset").onclick = () => submit("reset");
+  document.getElementById("winmmStatus").textContent =
+    (axes.pair ? axes.pair.split("").join(" / ") + " · " : "") + axes.status;
+  document.getElementById("winmmRaw").textContent = Object.entries(axes.raw).map(([axis,value]) => {
+    const range = axes.ranges[axis];
+    const center = axes.centers[axis] ?? "默认";
+    return axis + "  " + value + (range ? "  [" + range.join(", ") + "]  中心 " + center : "  未确认");
+  }).join("\n");
+}
+
 function applyState(state){
   if(!state) return;
   lastState = state;
+  renderWinmmAxes(state);
   const wu = document.getElementById("wheelUpCount"); if(wu) wu.textContent = String(state.wheel_up_sent ?? 0);
   const wd = document.getElementById("wheelDownCount"); if(wd) wd.textContent = String(state.wheel_down_sent ?? 0);
   const device = state.device;
@@ -1178,16 +1269,17 @@ function applyState(state){
   const cardCopy = document.getElementById("cardCopy");
   const quickText = document.getElementById("quickActionText");
   const quickHint = document.getElementById("quickActionHint");
-  const uipiBlocked = !!state.uipi_blocked;
+  const uipiBlocked = !!(state.permission_mismatch ?? state.uipi_blocked);
   const needAndroidA11y = !!(workbenchApi.isAndroid && state.android_a11y === false);
   statusCard.classList.toggle("warn-card", uipiBlocked || needAndroidA11y);
 
   if(device){
     const bat = typeof device.battery === "number" ? ` · ${device.battery}%` : "";
+    const connText = deviceConnectionLabel(device);
     profileStatus.classList.toggle("connected", enabled);
-    profileStatusText.textContent = (enabled ? "已连接" : "已暂停") + " · " + transportLabel(device.transport) + bat;
+    profileStatusText.textContent = (enabled ? "已连接" : "已暂停") + " · " + connText + bat;
     plateDot.className = "dot " + (enabled ? "on" : "pause");
-    plateProto.textContent = transportLabel(device.transport) + (device.usb_id ? " · " + device.usb_id : "");
+    plateProto.textContent = connText + (device.usb_id ? " · " + device.usb_id : "");
 
     if(needAndroidA11y){
       cardHeading.textContent = `已识别 ${device.name} · 需开启无障碍手势服务`;
@@ -1201,7 +1293,9 @@ function applyState(state){
       quickHint.textContent = "UIPI 权限拦截中";
     } else {
       cardHeading.textContent = `已自动识别 · ${device.name}`;
-      if(currentKind === "playstation"){
+      if(state.dialog_active && state.enabled && state.data_ok && state.foreground){
+        cardCopy.textContent = "已识别对话。用十字键切换选项，按确认键选择或继续。无需切换鼠标模式。";
+      } else if(currentKind === "playstation"){
         cardCopy.textContent = touchpadState.mode === "mouse"
           ? "DualSense 触控板处于「鼠标模式」：单指/右摇杆移光标，按 × 键或轻点左半=左键确认，短按 ○ 发 Esc 返回，再按触控板或 R3 退出。"
           : "DualSense 触控板当前处于「快捷手势模式」：上滑地图 / 下滑相机 / 左滑络米足迹 / 右滑备忘录，按下触控板即可切入鼠标模式并自动显现光标。";
@@ -1232,6 +1326,14 @@ function applyState(state){
   diagGame.textContent = state.foreground ? "前台中" : (state.game_running ? "已运行(后台)" : "未检测到");
   diagGame.className = state.foreground ? "ok" : "";
   diagGame.title = `前台进程: ${state.fg_exe || "未知"} | 标题: ${state.fg_title || "未知"} | 窗口类: ${state.fg_class || "未知"}`;
+  const diagConn = document.getElementById("diagConnStatus");
+  if(diagConn){
+    const stLabel = state.connection_status_label || (device ? deviceConnectionLabel(device) : "未连接");
+    const conf = device && device.connection_confidence ? ` · ${deviceConnectionLabel(device)}` : "";
+    diagConn.textContent = device ? `${stLabel}${conf}` : stLabel;
+    diagConn.className = state.connection_status === "input_ok" ? "ok"
+      : (["driver_unresponsive", "service_fault", "input_delayed", "device_disconnected"].includes(state.connection_status) ? "warn" : "");
+  }
   const diagFrames = document.getElementById("diagFrames");
   if(diagFrames){
     if(!device){
@@ -1288,33 +1390,92 @@ function applyState(state){
   diagAdmin.textContent = state.is_admin ? "管理员模式" : "普通权限";
   diagAdmin.className = state.is_admin ? "ok" : (state.game_elevated ? "warn" : "");
   const diagSend = document.getElementById("diagSend");
-  if(uipiBlocked){ diagSend.textContent = "被 UIPI 拦截"; diagSend.className = "warn"; }
-  else if(config.target_any_window){ diagSend.textContent = "全窗口测试中"; diagSend.className = "ok"; }
-  else { diagSend.textContent = state.foreground ? "正常送达" : "已暂停 · 等待游戏焦点"; diagSend.className = state.foreground ? "ok" : "warn"; }
+  diagSend.textContent = sendStatus(state);
+  diagSend.className = ["映射就绪","全窗口测试中"].includes(diagSend.textContent) ? "ok" : "warn";
+  const statsRow = document.getElementById("sendStatsRow");
+  if(statsRow){
+    const stats = state.send_stats;
+    statsRow.hidden = !stats;
+    if(stats){
+      document.getElementById("sendStats").textContent = stats.accepted + " / " + stats.rejected +
+        (stats.rejected ? " · 最近错误 " + stats.error : "");
+    }
+  }
+
+  const diagInst = document.getElementById("diagInstance");
+  if(diagInst){
+    const others = Number(state.other_instances || 0);
+    if(others > 0){
+      diagInst.textContent = `检测到另外 ${others} 个 PetitPad 实例`;
+      diagInst.className = "warn";
+    } else {
+      diagInst.textContent = state.mapping_mutex_owner === false ? "互斥锁未持有" : "单实例正常";
+      diagInst.className = state.mapping_mutex_owner === false ? "warn" : "ok";
+    }
+  }
+  const traceToggle = document.getElementById("inputTraceToggle");
+  if(traceToggle && typeof state.input_trace_enabled === "boolean"){
+    traceToggle.checked = state.input_trace_enabled;
+    const st = document.getElementById("inputTraceStatus");
+    if(st) st.textContent = state.input_trace_enabled ? "记录中" : "已关闭";
+  }
 
   const focusWarn = document.getElementById("focusWarn");
   if(focusWarn){
     const anyWin = !!(state.config && state.config.target_any_window);
     const noticeFresh = !!(state.notice && (Date.now() / 1000 - (state.notice_at || 0)) < 8);
+    const otherInstances = Number(state.other_instances || 0);
     let title = "", text = "";
     if(location.hash === "#old-build"){
       title = "后台仍在运行旧版本 PetitPad";
-      text = "检测到本地服务不是当前版本：为避免两个实例抢同一手柄，界面已复用旧服务。请在任务管理器结束所有 PetitPad 进程后重新启动，否则修复不会生效。";
-    } else if(location.hash === "#port-conflict"){
-      title = "端口被占用，已自动改用其它端口";
-      text = "8765 被其它程序或残留的 PetitPad 占用，本界面现使用端口 " + (location.port || "8765") +
-             "。建议在任务管理器结束旧的 PetitPad 进程，避免两个实例同时读取手柄。";
+      text = "检测到本地服务不是当前版本：为避免两个实例抢同一手柄，界面已复用旧服务。如需切换版本，请从托盘退出旧版后打开新版。";
+    } else if(location.hash === "#already-running"){
+      title = "已复用正在运行的 PetitPad 实例";
+      text = "系统已阻止重复启动第二个映射进程，避免同一手柄按键被发送两次。";
+    } else if(otherInstances > 0){
+      title = `检测到后台同时运行 ${otherInstances} 个其他 PetitPad 实例`;
+      text = "可能存在旧版 PetitPad 仍驻留后台并与当前实例重复映射输入，请先在系统托盘或任务管理器退出旧版。";
+    } else if(state.recovery_exhausted){
+      title = "底层驱动读取线程恢复已达上限";
+      text = "检测到驱动调用多次永久无响应。请点击诊断页「重启映射服务」重建输入会话，或完全退出后重新打开 PetitPad。";
+    } else if(state.driver_stalled){
+      title = "手柄读取超时";
+      text = "正在释放按键并重试读取。若持续无响应，请重新连接手柄。";
+    } else if(state.capture_stalled){
+      title = "画面采样暂时不可用";
+      text = "正在重试。恢复前无法自动识别对话，可暂用鼠标确认。";
+    } else if(state.scan_stalled || state.hid_scan_delayed || state.scan_failures >= 3){
+      title = "手柄扫描响应缓慢";
+      text = "正在保留已连接的设备并重试。若新手柄一直不出现，请重新打开 PetitPad.exe。";
+    } else if(state.window_stalled){
+      title = "游戏窗口查询响应缓慢";
+      text = "正在单独核对前台游戏。若震动未恢复，请重新打开 PetitPad.exe 并选择重启后台。";
     } else if(noticeFresh){
       title = "已自动切换手柄通道";
       text = state.notice;
     } else if(!enabled){
       // F8 暂停已有明显指示，不重复提示
+    } else if(device?.transport === "winmm" && reading.winmm_axes?.frozen){
+      title = "采样中断后右摇杆仍满偏，鼠标移动已暂停";
+      text = "松开右摇杆回中即可恢复。若未操作手柄，请按 F8 暂停映射，在「诊断」页检查轴布局并校准。";
+    } else if(state.capture_active){
+      title = "正在录制按键，已暂停发送";
+      text = "结束或取消录键后再操作游戏。";
+    } else if(state.mouse_mode && device && state.data_ok && !state.dialog_active){
+      title = "手柄鼠标模式已开启";
+      text = "A / × 为左键，左摇杆移动和探索震动暂停。再按鼠标模式键（默认 R3）恢复移动、跳跃和交互。";
+    } else if(device && state.data_ok === false && state.frames > 0){
+      title = "手柄数据已中断";
+      text = "已释放旧按键，正在等待新数据。请按一下手柄按键，若仍没有响应，请重新连接设备。";
     } else if(device && (state.report_mode || device.report_mode) === "bt-simple"){
       title = "蓝牙 DualSense 回落到简化报告";
       text = "手柄从完整的 0x31 报文回落到 0x01 简化报文：旧版会把按钮字节读错，表现就是「玩一会儿只剩左摇杆还能动」。本版已能正确解析简化报文，并会自动请求恢复完整模式、定期发送零强度保活包（不产生任何震动）。若按键仍不灵，请改用 USB 线连接，或在左侧设备列表点「重新扫描」。";
     } else if(device && state.data_ok === false){
       title = "手柄已识别，但没有读到任何输入帧";
       text = zeroFrameHint(device, state);
+    } else if(location.hash === "#port-conflict"){
+      title = "端口被占用，已自动改用其它端口";
+      text = "工作台已连接到本地端口 " + location.port + "。";
     } else if(!anyWin && !state.game_running){
       title = "等待《星布谷地》启动";
       text = "尚未检测到游戏窗口，手柄输入暂不发送。启动游戏后点回游戏窗口即可继续。";
@@ -1450,6 +1611,17 @@ async function triggerRumble(){
     return;
   }
   // 仅在无本地后端（纯浏览器静态预览）时回退 Web Gamepad API，绝不绕过后端紧急停止状态
+  if(window.location?.protocol !== "file:" || window.AndroidPad ||
+      new URLSearchParams(window.location.search).get("demo") !== "1"){
+    hint.textContent = "震动服务不可用，请检查 PetitPad 是否在线";
+    return;
+  }
+  let pausedFlag = false;
+  try{ pausedFlag = localStorage.getItem("petitpad_feedback_paused") === "1"; }catch(e){}
+  if(window.__petitpadFeedbackPaused || (lastState && lastState.paused) || pausedFlag){
+    hint.textContent = "触觉反馈已紧急停止，请先在「触觉反馈」页恢复";
+    return;
+  }
   const pads = navigator.getGamepads ? navigator.getGamepads() : [];
   const gp = [...pads].find(Boolean);
   if(gp && gp.vibrationActuator && gp.vibrationActuator.playEffect){
@@ -1482,7 +1654,7 @@ function classifyBrowserPad(id){
 }
 
 function pollWebGamepad(){
-  if(demo || workbenchApi.isAndroid || (lastState && lastState.device && lastState.device.transport !== "web")) return;
+  if(serviceStale || demo || workbenchApi.isAndroid || (lastState && lastState.device && lastState.device.transport !== "web")) return;
   if(!navigator.getGamepads) return;
   const pads = [...navigator.getGamepads()].filter(Boolean);
   if(!pads.length) return;
@@ -1499,26 +1671,99 @@ function pollWebGamepad(){
   });
 }
 
-let pollFails = 0;
-function showServiceDown(){
+let pollFails = 0, firstFailureAt = 0, pollTimer = null, pollBusy = false;
+let serviceStale = false, nextDiscovery = 0;
+function markStale(){
+  if(serviceStale) return;
+  serviceStale = true;
+  // Clear the last battery, buttons and trigger readings before showing the warning.
+  if(window.__BOOT__){
+    applyState({enabled:false, devices:[], device:null, active_actions:[], active_modifiers:[], capture_active:false,
+      reading:{connected:false, pressed:[], left_stick:[0,0], right_stick:[0,0], triggers:[0,0],
+        touch:{active:false,x:0,y:0,click:false}}});
+    for(const [id, value] of Object.entries({
+      tagText:"数据已过期", cardHeading:"暂时无法读取手柄状态", profileStatusText:"数据已过期",
+      cardCopy:"请等待后台连接恢复，当前无法确认手柄是否在线。", quickActionText:"等待后台恢复",
+      quickActionHint:"暂不可用", diagSend:"状态未知", focusState:"状态未知",
+      powerText:"状态未知", livePillText:"等待后台恢复", diagGame:"状态未知", diagFrames:"数据已过期"
+    })){
+      const el = document.getElementById(id);
+      if(el) el.textContent = value;
+    }
+    for(const id of ["quickAction", "power"]){
+      const btn = document.getElementById(id);
+      if(btn) btn.disabled = true;
+    }
+  }
+}
+function serviceNotice(title, message){
   const warn = document.getElementById("focusWarn");
   if(!warn) return;
   warn.hidden = false;
-  document.getElementById("focusWarnTitle").textContent = "后台服务已断开";
-  document.getElementById("focusWarnText").textContent =
-    "无法连接本地服务 127.0.0.1:" + (location.port || "8765") +
-    "。请重新运行 PetitPad.exe；若刚升级覆盖过，先在任务管理器结束残留的旧进程，避免两个实例抢占端口和手柄。";
+  document.getElementById("focusWarnTitle").textContent = title;
+  document.getElementById("focusWarnText").textContent = message;
 }
 async function poll(){
+  if(pollBusy) return;
+  clearTimeout(pollTimer);
+  pollBusy = true;
   try{
-    const data = await workbenchApi.getState();
-    pollFails = 0;
-    if(data.device || !(lastState && lastState.device && lastState.device.transport === "web")) applyState(data);
-    return;
-  }catch(err){}
-  pollFails++;
-  if(pollFails >= 3){ showServiceDown(); return; }
-  pollWebGamepad();
+    let data;
+    try{
+      data = await workbenchApi.getState(pollFails);
+      if(!data || typeof data.enabled !== "boolean" ||
+         (window.__BOOT__?.build_id && data.build_id && data.updated > 0 && Date.now() / 1000 - data.updated > 10))
+        throw new Error("Invalid or stale state");
+    }catch(err){
+      if(pollFails === 0) firstFailureAt = Date.now();
+      pollFails++;
+      if(pollFails >= 3 && Date.now() - firstFailureAt >= 2000){
+        markStale();
+        const status = await workbenchApi.serviceStatus();
+        if(status === "stalled"){
+          serviceNotice("后台在线，手柄映射已停顿", "启动或输入处理超时。正在重试，如未恢复请再次打开 PetitPad.exe。");
+        }else if(status === "stopping"){
+          serviceNotice("后台正在退出", "等待释放按键和手柄，重新启动后工作台会自动连接。");
+        }else if(status !== "offline"){
+          serviceNotice("后台服务在线，状态暂时无法读取", "数据已过期，正在重试。若持续无法读取，请重新打开 PetitPad.exe 并选择重启。");
+        }else{
+          serviceNotice("正在重新连接后台服务", "暂时无法连接 " + location.host +
+            "。正在查找本机服务，若持续无法恢复，请重新打开 PetitPad.exe。");
+        }
+        if(Date.now() >= nextDiscovery){
+          nextDiscovery = Date.now() + 8000;
+          const url = await workbenchApi.findWorkbench();
+          if(url) location.replace(url);
+        }
+      }
+      return;
+    }
+    try{
+      if(window.__BOOT__?.build_id && data.build_id && data.build_id !== window.__BOOT__.build_id){
+        location.reload();
+        return;
+      }
+      applyState(data);
+      if(serviceStale){
+        for(const id of ["quickAction", "power"]){
+          const btn = document.getElementById(id);
+          if(btn) btn.disabled = false;
+        }
+        serviceStale = false;
+      }
+      pollFails = 0;
+      nextDiscovery = 0;
+    }catch(err){
+      pollFails++;
+      if(pollFails === 1) console.error("PetitPad state render failed", err);
+      serviceNotice("手柄状态显示异常", "已收到后台数据，请刷新工作台。");
+    }
+  }finally{
+    pollBusy = false;
+    const delay = pollFails ? Math.min(4000, 250 * 2 ** Math.min(pollFails - 1, 4))
+                            : (document.hidden ? 1000 : 60);
+    pollTimer = setTimeout(poll, delay);
+  }
 }
 
 /* ---------- 绑定全部按钮与控件 ---------- */
@@ -1557,7 +1802,7 @@ if(location.protocol.startsWith("http") && !workbenchApi.isAndroid){
     window.close();
   };
 }
-document.getElementById("tag").onclick = () => { follow = true; if(lastState){ applyState(lastState); renderSeg(); } else setTag("idle"); };
+document.getElementById("tag").onclick = () => { if(serviceStale){ poll(); return; } follow = true; if(lastState){ applyState(lastState); renderSeg(); } else setTag("idle"); };
 document.getElementById("power").onclick = async () => {
   enabled = !enabled;
   document.getElementById("power").setAttribute("aria-pressed", String(enabled));
@@ -1631,6 +1876,9 @@ function bindConfigInputs(){
   document.getElementById("cfgSwitchA").onchange = e => push({nintendo_confirm_east: e.target.checked});
   document.getElementById("cfgAutoAlt").onchange = e => push({auto_alt_mouse_mode: e.target.checked});
   document.getElementById("cfgSuppressClick").onchange = e => push({suppress_click_while_tool: e.target.checked});
+  const allowCurInput = document.getElementById("cfgAllowCursorClick");
+  if(allowCurInput) allowCurInput.onchange = e => push({allow_cursor_visible_a_click: e.target.checked});
+  document.getElementById("cfgDialogNavigation")?.addEventListener("change", e => push({dialog_navigation:e.target.checked}));
   document.getElementById("cfgMenuNavigation").onchange = e => push({menu_navigation: e.target.checked});
   document.getElementById("cfgAnyWin").onchange = e => push({target_any_window: e.target.checked});
 }
@@ -1652,6 +1900,138 @@ function bindWheelTestInputs(){
   if(wd) wd.onclick = () => wheelTest(-1, wd);
 }
 bindWheelTestInputs();
+
+/* ---------- 输入映射追踪诊断（默认关闭） ---------- */
+let lastTraceReport = "";
+async function refreshInputTrace(){
+  if(workbenchApi.isAndroid || !location.protocol.startsWith("http")) return null;
+  try{
+    const resp = await fetch("/api/input-trace", {cache: "no-store"});
+    if(!resp.ok) return null;
+    const data = await resp.json();
+    lastTraceReport = data.reportText || "";
+    const st = document.getElementById("inputTraceStatus");
+    if(st) st.textContent = data.enabled ? "记录中" : "已关闭";
+    const toggle = document.getElementById("inputTraceToggle");
+    if(toggle) toggle.checked = !!data.enabled;
+    const stats = data.stats || {};
+    const statsEl = document.getElementById("inputTraceStats");
+    if(statsEl){
+      statsEl.textContent = `Enter ${stats.enter_events || 0} · 左键点击 ${stats.mouse_left_tap_events || 0} · 拦截 ${stats.confirm_suppressed || 0}`;
+    }
+    const verdictEl = document.getElementById("inputTraceVerdict");
+    if(verdictEl && data.verdict) verdictEl.textContent = data.verdict;
+    const logEl = document.getElementById("inputTraceLog");
+    if(logEl){
+      logEl.style.display = (data.enabled || (data.entries && data.entries.length)) ? "block" : "none";
+      logEl.textContent = data.reportText || "";
+    }
+    return data;
+  } catch(_){
+    return null;
+  }
+}
+
+function bindInputTraceUI(){
+  const toggle = document.getElementById("inputTraceToggle");
+  const copyBtn = document.getElementById("inputTraceCopy");
+  const clearBtn = document.getElementById("inputTraceClear");
+  const exportDiagBtn = document.getElementById("exportDiagBtn");
+  const restartServiceBtn = document.getElementById("restartServiceBtn");
+  const exitAppBtn = document.getElementById("exitAppBtn");
+  if(restartServiceBtn){
+    restartServiceBtn.onclick = async () => {
+      if(workbenchApi.isAndroid || !location.protocol.startsWith("http")) return;
+      const prev = restartServiceBtn.textContent;
+      restartServiceBtn.disabled = true;
+      restartServiceBtn.textContent = "重建中…";
+      try{
+        const res = await workbenchApi.post("/api/service/restart", {});
+        restartServiceBtn.textContent = res && res.ok ? "已重建 ✓" : "重建失败";
+      } catch(_){
+        restartServiceBtn.textContent = "重建失败";
+      } finally {
+        setTimeout(() => { restartServiceBtn.textContent = prev; restartServiceBtn.disabled = false; }, 1600);
+      }
+    };
+  }
+  if(exitAppBtn){
+    exitAppBtn.onclick = async () => {
+      if(workbenchApi.isAndroid || !location.protocol.startsWith("http")) return;
+      exitAppBtn.disabled = true;
+      exitAppBtn.textContent = "正在退出…";
+      try{
+        await workbenchApi.post("/api/shutdown", {});
+      } catch(_){}
+    };
+  }
+  if(exportDiagBtn){
+    exportDiagBtn.onclick = async () => {
+      if(workbenchApi.isAndroid || !location.protocol.startsWith("http")) return;
+      const prev = exportDiagBtn.textContent;
+      exportDiagBtn.textContent = "导出中…";
+      try{
+        const resp = await fetch("/api/diagnostics/export", {cache: "no-store"});
+        if(!resp.ok) throw new Error("export failed");
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "petitpad-diagnostics.txt";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        exportDiagBtn.textContent = "已导出 ✓";
+      } catch(_){
+        exportDiagBtn.textContent = "导出失败";
+      } finally {
+        setTimeout(() => { exportDiagBtn.textContent = prev; }, 1600);
+      }
+    };
+  }
+  if(toggle){
+    toggle.onchange = async () => {
+      await workbenchApi.post("/api/input-trace", {enabled: toggle.checked});
+      await refreshInputTrace();
+    };
+  }
+  if(clearBtn){
+    clearBtn.onclick = async () => {
+      await workbenchApi.post("/api/input-trace", {clear: true});
+      await refreshInputTrace();
+    };
+  }
+  if(copyBtn){
+    copyBtn.onclick = async () => {
+      const data = await refreshInputTrace();
+      const text = (data && data.reportText) || lastTraceReport || "";
+      if(!text) return;
+      try{
+        if(navigator.clipboard && navigator.clipboard.writeText){
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.append(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+        }
+        const prev = copyBtn.textContent;
+        copyBtn.textContent = "已复制 ✓";
+        setTimeout(() => { copyBtn.textContent = prev; }, 1500);
+      } catch(_){}
+    };
+  }
+  setInterval(() => {
+    const t = document.getElementById("inputTraceToggle");
+    if(t && t.checked) refreshInputTrace();
+  }, 600);
+}
+bindInputTraceUI();
 
 /* ---------- 启动初始化 ---------- */
 const params = new URLSearchParams(location.search);
@@ -1708,7 +2088,8 @@ if(workbenchApi.hasAndroidState && !demo){
   workbenchApi.getState().then(data => { if(data) applyState(data); }).catch(() => {});
 } else if(location.protocol.startsWith("http") && !demo){
   poll();
-  setInterval(poll, 60);
+  document.addEventListener("visibilitychange", () => { if(!document.hidden) poll(); });
+  window.addEventListener("online", poll);
 } else if(!demo){
   setInterval(pollWebGamepad, 60);
 }

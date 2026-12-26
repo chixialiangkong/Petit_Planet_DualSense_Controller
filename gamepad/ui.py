@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -16,6 +17,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .instance_lock import get_process_handle_count, workbench_routes
+
+WORKBENCH_PORTS = (*range(8765, 8774), 18765, 18766)
 MAX_REQUEST_BYTES = 64 * 1024  # 64 KiB
 # 提前拒绝（403/413/415/400/404）时最多丢弃的请求体，避免无界读取。
 MAX_DRAIN_BYTES = 2 * 1024 * 1024  # 2 MiB
@@ -48,7 +52,6 @@ def build_fingerprint() -> str:
         from . import __version__
         return f"src-{__version__}"
     try:
-        import hashlib
         digest = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()[:10]
         return f"exe-{digest}"
     except OSError:
@@ -79,6 +82,15 @@ def safe_json_for_script(payload: object) -> str:
     )
 
 
+def _discovery_path(installation: str, origin: str) -> str:
+    # Bind an already-open page to its original port even after the history
+    # rolls over. This path only enables reading the minimal discovery reply.
+    if not installation:
+        return "/api/discover"
+    tag = hashlib.sha256(f"{installation}|{origin}".encode("ascii")).hexdigest()
+    return "/api/discover?route=" + tag
+
+
 class _RequestError(Exception):
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
@@ -91,6 +103,8 @@ class _Handler(BaseHTTPRequestHandler):
     # 界面每 60ms 轮询一次 /api/state。HTTP/1.1 keep-alive 让浏览器复用连接，
     # 避免每秒新建十余个线程和 socket（Windows 上容易触发 TIME_WAIT 与瞬时空响应）。
     protocol_version = "HTTP/1.1"
+    timeout = 15  # Reclaim idle keep-alive and incomplete request threads.
+    disable_nagle_algorithm = True
 
     def log_message(self, *args) -> None:  # 静默
         return
@@ -226,6 +240,17 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
+        if self.path.partition("?")[0] == "/api/discover" and self.command == "GET":
+            origin = self.headers.get("Origin", "")
+            known = origin in {f"http://127.0.0.1:{p}" for p in self.server.discovery_ports}
+            port = origin.removeprefix("http://127.0.0.1:")
+            signed_route = (origin != port and 1 <= len(port) <= 5 and port.isascii()
+                            and port.isdecimal() and 0 < int(port) < 65536
+                            and self.server.installation
+                            and self.path == _discovery_path(self.server.installation, origin))
+            if known or signed_route:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
         self.end_headers()
         self.wfile.write(body)
 
@@ -273,12 +298,101 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._check_host():
             return
         path = self.path.split("?", 1)[0]
-        if path == "/api/health":
-            # 不依赖 Hub/Daemon：供单实例探活，绝不因设备状态异常而失败。
-            self._json({"ok": True, "service": "petitpad", "build_id": build_fingerprint()})
+        # An HTTP worker can still respond while the mapping thread is stuck.
+        if path in ("/api/health", "/api/discover", "/api/state"):
+            tick = self.hub.last_tick
+            age = max(0., time.monotonic() - tick) if tick is not None else None
+            now = time.monotonic()
+            starting_at = self.hub.starting_at
+            scan_started = self.hub.scan_started
+            window_delay = self.hub.window_delay_since
+            window_stalled = window_delay is not None and now-window_delay > 15
+            io_stalled = any(stamp is not None and now-stamp > 15 for stamp in
+                             (self.hub.driver_delay_since, self.hub.capture_delay_since))
+            startup_stuck = tick is None and starting_at is not None and now-starting_at > 15
+            delay = self.hub.hid_delay_since
+            scan_stuck = ((scan_started is not None and now-scan_started > 15)
+                          or (delay is not None and now-delay > 15)
+                          or any(stamp is not None and now-stamp > 15 for stamp in
+                                 (self.hub.scan_progress_at, self.hub.monitor_progress_at)))
+            mapping = ("stopping" if self.hub.stop_event.is_set() else
+                       "stalled" if startup_stuck or (age is not None and age > 8) else
+                       "starting" if tick is None else "running")
+            if path == "/api/health":
+                # A stalled mapping thread or exhausted reader must not look healthy.
+                owner = getattr(self.hub, "owner", None)
+                with self.hub._lock:
+                    snap_brief = dict(self.hub._state) if isinstance(self.hub._state, dict) else {}
+                dev_brief = snap_brief.get("device")
+                xi = getattr(getattr(owner, "manager", None), "xinput", None) if owner is not None else None
+                exhausted_fn = getattr(xi, "recovery_exhausted", None) if xi is not None else None
+                recovery_exhausted = bool(exhausted_fn()) if callable(exhausted_fn) else bool(snap_brief.get("recovery_exhausted", False))
+                sink_obj = getattr(owner, "sink", None) if owner is not None else None
+                daemon_running = bool(getattr(owner, "_daemon_running", False)) if owner is not None else False
+                pacer_thread = getattr(sink_obj, "_pacer_thread", None) if sink_obj is not None else None
+                if sink_obj is not None and (daemon_running or pacer_thread is not None):
+                    pacer_alive = bool(getattr(sink_obj, "pacer_active", False))
+                else:
+                    pacer_alive = None
+                fb_obj = getattr(owner, "feedback", None) if owner is not None else None
+                fb_worker = getattr(fb_obj, "worker", None) if fb_obj is not None else None
+                feedback_alive = bool(fb_worker.is_alive()) if fb_worker is not None else None
+                started_wall = getattr(self.hub, "started_wall", None)
+                uptime_sec = round(max(0.0, time.time() - started_wall), 1) if isinstance(started_wall, (int, float)) else 0.0
+                self._json({"ok": True, "service": "petitpad", "build_id": build_fingerprint(),
+                            "mapping": mapping, "tick_age": age, "pid": os.getpid(),
+                            "installation": self.server.installation,
+                            "io_stalled": io_stalled, "window_stalled": window_stalled,
+                            "scan_stalled": scan_stuck, "port": self.server.server_address[1],
+                            "recovery_exhausted": recovery_exhausted,
+                            "driver_stalled": bool(snap_brief.get("driver_stalled", False)),
+                            "connection_status": str(snap_brief.get("connection_status", "disconnected")),
+                            "connection_mode": str((dev_brief or {}).get("connection_mode", "")),
+                            "device_connected": bool(dev_brief),
+                            "pacer_alive": pacer_alive,
+                            "monitor_alive": bool(getattr(owner, "_bg_monitor_active", False)) if owner is not None else None,
+                            "feedback_alive": feedback_alive,
+                            "uptime_sec": uptime_sec,
+                            "threads": threading.active_count(),
+                            "handles": get_process_handle_count(),
+                            "other_instances": int(snap_brief.get("other_instances", 0) or 0)})
+                return
+            if mapping in ("stalled", "stopping"):
+                self._json({"ok": False, "error": "mapping unavailable", "mapping": mapping}, 503)
+                return
+            if path == "/api/discover":
+                self._json({"ok": True, "service": "petitpad", "build_id": build_fingerprint(),
+                            "installation": self.server.installation, "port": self.server.server_address[1]})
+                return
+        if path == "/api/diagnostics/export":
+            # 一键导出：仅返回已脱敏文本附件，绝不自动上传、不含隐私字段。
+            try:
+                from .diagnostics_export import build_diagnostic_text
+
+                snap = dict(self.hub.snapshot())
+                snap.setdefault("build_id", build_fingerprint())
+                owner = getattr(self.hub, "owner", None)
+                service = getattr(owner, "feedback", None) if owner is not None else None
+                fb_state = service.state(full=True) if service is not None else {}
+                text = build_diagnostic_text(snap, fb_state)
+                body = text.encode("utf-8")
+                self._drain_body()
+                self.send_response(200)
+                self._responded = True
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Disposition",
+                                 'attachment; filename="petitpad-diagnostics.txt"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception:
+                self._json({"error": "诊断导出失败"}, 500)
             return
         if path == "/api/state":
-            self._json(self.hub.snapshot())
+            self._json(dict(self.hub.snapshot(), scan_stalled=scan_stuck,
+                            window_stalled=window_stalled, scan_failures=self.hub.scan_failures))
             return
         if path in ("/api/feedback", "/api/feedback/state"):
             owner = self.hub.owner
@@ -290,6 +404,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/haptics":
             self._json(self.hub.haptics())
+            return
+        if path == "/api/input-trace":
+            self._json(self.hub.input_trace_snapshot())
             return
         if path in ("/", "/index.html"):
             target = UI_DIR / "index.html"
@@ -303,7 +420,11 @@ class _Handler(BaseHTTPRequestHandler):
                     "</body>",
                     '<script src="feedback.js"></script></body>',
                 )
-                boot = safe_json_for_script(self.hub.snapshot())
+                boot = safe_json_for_script(dict(self.hub.snapshot(),
+                                                 installation=self.server.installation,
+                                                 discovery_path=_discovery_path(self.server.installation,
+                                                      f"http://127.0.0.1:{self.server.server_port}"),
+                                                 discovery_ports=self.server.discovery_ports[:19]))
                 html = html.replace("<!--BOOT-->", f"<script>window.__BOOT__={boot};</script>")
                 self._write(200, html.encode("utf-8"), "text/html; charset=utf-8")
                 return
@@ -333,6 +454,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"error": "反馈服务未就绪"}, 503)
                 return
             op = path[14:]
+            if op == "set_device_preset" and "deviceSession" not in payload:
+                payload = dict(payload, deviceSession="")
             if op == "diagnose":
                 payload = dict(payload, daemon=self.hub.snapshot())
             try:
@@ -346,6 +469,19 @@ class _Handler(BaseHTTPRequestHandler):
             target = bool(payload.get("enabled", not current))
             self.hub.set_enabled(target)
             self._json({"enabled": target})
+            return
+
+        if path == "/api/winmm/axes":
+            try:
+                if self.hub.owner is None:
+                    raise ValueError("手柄服务尚未就绪")
+                self.hub.owner.configure_winmm(payload)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+            except OSError:
+                self._json({"ok": False, "error": "校准文件保存失败，请检查目录权限"}, 500)
+            else:
+                self._json({"ok": True})
             return
 
         if path == "/api/config":
@@ -413,6 +549,17 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "invalid wheel parameters"}, code=400)
                 return
             self._json({"ok": self.hub.test_wheel(direction, count)})
+            return
+
+        if path == "/api/input-trace":
+            enabled_arg = payload.get("enabled") if "enabled" in payload else None
+            clear_arg = bool(payload.get("clear", False))
+            self._json(
+                self.hub.set_input_trace(
+                    enabled=(None if enabled_arg is None else bool(enabled_arg)),
+                    clear=clear_arg,
+                )
+            )
             return
 
         if path == "/api/bindings":
@@ -491,12 +638,45 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(exc)}, code=400)
             return
 
+        if path == "/api/service/restart":
+            fn = getattr(self.hub, "restart_mapping_service", None)
+            if not callable(fn):
+                self._json({"ok": False, "error": "映射服务不支持在线重启"}, code=503)
+                return
+            try:
+                res = fn()
+                self._json(res, code=200 if res.get("ok") else 503)
+            except Exception as exc:
+                self._json({"ok": False, "error": str(exc)}, code=500)
+            return
+
         if path == "/api/shutdown":
+            if ("pid" in payload or "build_id" in payload) and (
+                    payload.get("pid") != os.getpid() or payload.get("build_id") != build_fingerprint()):
+                self._json({"ok": False, "error": "instance changed"}, 409)
+                return
             self._json({"ok": True})
             threading.Thread(target=self.hub.request_shutdown, daemon=True).start()
             return
 
         self._write(404, b"not found", "text/plain; charset=utf-8")
+
+
+class _DiscoveryHandler(_Handler):
+    """Read-only rendezvous for a workbench whose new port was unknown at boot."""
+
+    def do_GET(self):
+        if not self._check_host():
+            return
+        if self.path.partition("?")[0] != "/api/discover":
+            self._json({"ok": False}, 404)
+            return
+        target = self.server.target
+        self._json({"ok": True, "service": "petitpad", "port": self.server.server_port,
+                    "workbench_port": target.server_port, "installation": target.installation})
+
+    def do_POST(self):
+        self._json({"ok": False}, 405)
 
 
 class _LocalHTTPServer(ThreadingHTTPServer):
@@ -505,6 +685,23 @@ class _LocalHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = False
     daemon_threads = True
     request_queue_size = 32
+    discovery_server = None
+
+    def shutdown(self):
+        if self.discovery_server is not None:
+            self.discovery_server.shutdown()
+        super().shutdown()
+
+    def server_close(self):
+        if self.discovery_server is not None:
+            self.discovery_server.server_close()
+        super().server_close()
+
+    def handle_error(self, request, client_address):
+        # A windowed executable has no stderr. Keep accepting new requests.
+        exc = sys.exc_info()[1]
+        if exc is not None and not isinstance(exc, ConnectionError):
+            _log_exception(exc)
 
 
 def serve(hub, port: int = 8765) -> ThreadingHTTPServer:
@@ -513,7 +710,8 @@ def serve(hub, port: int = 8765) -> ThreadingHTTPServer:
     返回 server，实际端口用 ``server.server_address[1]`` 读取（port=0 时由系统分配）。
     """
     handler = type("Handler", (_Handler,), {"hub": hub})
-    candidates = [port] if port == 0 else [port, *(port + i for i in range(1, 9))]
+    candidates = ([port] if port == 0 else WORKBENCH_PORTS if port == 8765
+                  else range(port, min(port + 9, 65536)))
     last_error: OSError | None = None
     server = None
     for candidate in candidates:
@@ -527,6 +725,32 @@ def serve(hub, port: int = 8765) -> ThreadingHTTPServer:
     if server is None:
         raise last_error or OSError("failed to bind local UI port")
 
+    # Only the actual packaged mapper owns a persistent route history.
+    server.installation, recent = ("", [])
+    if getattr(sys, "frozen", False):
+        server.installation, recent = workbench_routes(server.server_port)
+    # Predictable within a single installation. Old pages already know these
+    # two ports even before a move to a never-before-seen ephemeral port.
+    rendezvous = []
+    if server.installation:
+        base = int(server.installation[:8], 16) % 8000
+        rendezvous = [23000 + base, 33000 + base]
+    server.discovery_ports = list(dict.fromkeys((*WORKBENCH_PORTS, *rendezvous, *recent)))
+    if server.server_port not in WORKBENCH_PORTS:
+        for address in rendezvous:
+            if address == server.server_port:
+                continue
+            try:
+                relay = _LocalHTTPServer(("127.0.0.1", address), _DiscoveryHandler)
+            except OSError:
+                continue
+            relay.target = server
+            relay.installation = server.installation
+            relay.discovery_ports = server.discovery_ports
+            server.discovery_server = relay
+            threading.Thread(target=relay.serve_forever, args=(.1,), daemon=True,
+                             name="petitpad-discovery").start()
+            break
     thread = threading.Thread(target=server.serve_forever, name="petitpad-ui", daemon=True)
     thread.start()
     return server

@@ -33,7 +33,13 @@ static void spectrum(Complex* bins, float* out) {
 }
 
 // State: DC pair, low-pass pair, envelope, previous RMS, slow floor, phase, two side envelopes.
-API void pp_process(const short* src, float* dst, float* state, const float* cfg, float* metrics) {
+// `stepDst` is optional: when provided, the footstep accent (hit + cadence emphasis)
+// is written there SEPARATELY from the ambient music bed written to `dst`. This lets
+// the Python mixer gate footsteps and environment on independent user switches
+// instead of one shared `bed` scalar (the root cause of "turning off walking muted
+// every other vibration"). Pass nullptr for the legacy combined behaviour.
+static void process_core(const short* src, float* dst, float* stepDst,
+                         float* state, const float* cfg, float* metrics) {
     float hp = 1 - std::exp(-tau * cfg[0] / 48000);
     float lp = 1 - std::exp(-tau * cfg[1] / 48000);
     float power = 0, energy = 0;
@@ -134,9 +140,11 @@ API void pp_process(const short* src, float* dst, float* state, const float* cfg
         for (int c = 0; c < 2; ++c) {
             float& sample = dst[2*i + c];
             float pan = cadence && (c ? alternate : -alternate) > 0 ? .58f : 1.f;
-            // Leave room above the walking pulse for takeoff and impacts.
-            // Keep the ambience independent of the accent level.
-            sample = sample * cfg[5] + (sample * accent * .34f + hit * cfg[4] * .105f) * pan;
+            // Keep the legacy ABI. Raw capture never feeds actuators.
+            float step = (sample * accent * .34f + hit * cfg[4] * .105f) * pan;
+            if (stepDst) stepDst[2*i + c] = step;
+            // Legacy combined output preserved for callers that don't split.
+            sample = stepDst ? 0.f : step;
         }
     }
     lowFloor += .045f * (bass - lowFloor);
@@ -147,6 +155,17 @@ API void pp_process(const short* src, float* dst, float* state, const float* cfg
     metrics[68] = cadence ? float(gait) : 0;
     metrics[69] = interval * 10;
     metrics[70] = age == 1 ? 1.f : 0.f;
+}
+
+// Legacy entry point: combined ambient + footstep bed in one buffer.
+API void pp_process(const short* src, float* dst, float* state, const float* cfg, float* metrics) {
+    process_core(src, dst, nullptr, state, cfg, metrics);
+}
+
+// Split entry point: ambient bed in `ambient`, footstep accent in `step`.
+API void pp_process_split(const short* src, float* ambient, float* step,
+                          float* state, const float* cfg, float* metrics) {
+    process_core(src, ambient, step, state, cfg, metrics);
 }
 
 // Parameters per voice: kind, sample offset, duration, start/end Hz, ADSR in ms
@@ -199,4 +218,18 @@ API void pp_mix_channels(float* dst, const float* background, float gain, float 
 
 API void pp_mix(float* dst, const float* background, float gain, float bed, float* peak) {
     pp_mix_channels(dst, background, gain, bed, peak, 1.f, 1.f);
+}
+
+// Split mixer: independent gains for the environment bed and the footstep accent.
+// Voices already rendered into `dst` are combined with both sources, then trimmed.
+API void pp_mix_channels_split(float* dst, const float* ambient, const float* step,
+                               float gain, float ambientBed, float stepBed, float* peak,
+                               float left, float right) {
+    peak[0] = peak[1] = 0;
+    for (int i = 0; i < 960; ++i) {
+        float x = (dst[i] + ambient[i] * ambientBed + step[i] * stepBed) * gain;
+        const float trim = (i % 2) ? right : left;
+        dst[i] = std::isfinite(x) ? .45f * std::tanh(x / .45f) * std::clamp(trim, 0.f, 1.f) : 0;
+        peak[i%2] = std::max(peak[i%2], std::abs(dst[i]));
+    }
 }

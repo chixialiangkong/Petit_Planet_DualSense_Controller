@@ -47,6 +47,7 @@ class _FakeKernel32:
 
     def WriteFile(self, _handle, buf, length, written_ptr, _ov):
         self.writes.append(bytes(buf.raw[:length]))
+        written_ptr._obj.value = length
         return 1
 
 
@@ -174,6 +175,7 @@ class SwitchProRumbleTests(unittest.TestCase):
         has_48 = any(len(w) >= 12 and w[0] == 0x01 and w[10] == 0x48 and w[11] == 0x01 for w in k32.writes)
         self.assertTrue(has_48)
 
+        reader._handle_frame(b"\x30" + bytes(63))  # 当前连接必须有有效输入报告
         self.assertTrue(reader.switch_feedback_ready)
         self.assertTrue(reader.feedback_ready)
         self.assertFalse(reader.usb_feedback_ready)
@@ -420,6 +422,9 @@ class MultiControllerFeedbackServiceTests(unittest.TestCase):
         reader.connected = True
         reader.transport = "hid-usb"
         reader._handle = 77
+        self.assertFalse(reader.switch_feedback_ready)
+        reader._init_device(77)
+        reader._handle_frame(b"\x30" + bytes(63))
 
         with tempfile.TemporaryDirectory() as tmp:
             store = Presets(Path(tmp))
@@ -513,6 +518,9 @@ class DaemonMultiControllerFeedbackTests(unittest.TestCase):
         sw_reader.connected = True
         sw_reader.transport = "hid-usb"
         sw_reader._handle = 55
+        self.assertFalse(sw_reader.switch_feedback_ready)
+        sw_reader._init_device(55)
+        sw_reader._handle_frame(b"\x30" + bytes(63))
         mgr._hid_readers[sw_path] = sw_reader
         dev_sw = Device(index=0, kind=Kind.SWITCH, name="Switch Pro 控制器", vid=NINTENDO_VID, pid=0x2009, transport="hid-usb", path=sw_path, native_hid=True)
         daemon.devices = [dev_sw]

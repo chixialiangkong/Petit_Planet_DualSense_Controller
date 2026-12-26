@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 # 与原模块相同的常量，保证 daemon 的 _menu_monitor 计时代码可正常运行。
 CAPTURE_INTERVAL = 0.12
+FAST_CAPTURE_INTERVAL = 0.03
 MAX_FRAME_AGE = 0.45
 CONFIRM_TIMEOUT = 0.65
 MENU_EXIT_GRACE = 0.15
@@ -46,7 +47,14 @@ class MenuCapture:
         self.bag_seen: MenuFrame | None = None
         self.scroll_preview: MenuFrame | None = None
 
-    def sample(self, enabled: bool, scroll=None) -> None:
+    dialog_candidate = bubble = None
+    checked_at = -float('inf')
+    capturing = False
+
+    def failed_capture(self):
+        pass
+
+    def sample(self, enabled: bool, scroll=None, *, dialogs=True, bags=True) -> None:
         self.latest = None
 
 

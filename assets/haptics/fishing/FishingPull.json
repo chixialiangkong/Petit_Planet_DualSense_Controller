@@ -3,7 +3,7 @@
   "id": "FishingPull",
   "name": "收线",
   "group": "fishing",
-  "track": "Trigger",
+  "track": "Interaction",
   "enabled": true,
   "priority": 50,
   "cooldown": 850,

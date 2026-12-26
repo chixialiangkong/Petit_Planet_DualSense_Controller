@@ -27,7 +27,8 @@ def _dialog_layout(image) -> MenuLayout | None:
 
     def paper(pixel):
         r, g, b = pixel
-        return r >= 222 and g >= 220 and 183 <= b <= 224 and 12 <= r - b <= 36
+        return (r >= 207 and g >= 204 and 162 <= b <= 242
+                and 10 <= r - b <= 41 and -7 <= r - g <= 16)
 
     # Verify the dialogue bubble independently of the dark choice backgrounds.
     bubble_samples = [
@@ -38,15 +39,89 @@ def _dialog_layout(image) -> MenuLayout | None:
     if sum(bubble_samples) < 10:
         return None
 
-    centers = _choice_centers(image, (.60, .29, .89, .73))
-    if 2 <= len(centers) <= 5:
+    # A real bubble has an upper edge and does not fill the whole scene.
+    # Use relative brightness for light backgrounds and mildly tinted captures.
+    edge_columns = 0
+    for x in (.34, .44, .54, .63):
+        px = int(w*x)
+        # Text can cover a whole baseline. Sample several heights per column.
+        inside = next((pixels[px, int(h*y)] for y in (.89, .81, .93)
+                       if paper(pixels[px, int(h*y)])), None)
+        if inside and any(
+                not paper(pixels[px, int(h*y)])
+                and max(abs(c-d) for c, d in zip(inside, pixels[px, int(h*y)])) >= 18
+                for y in (.64, .68, .71)):
+            edge_columns += 1
+    outside = sum(not paper(pixels[int(w*x), int(h*y)])
+                  for x in (.06, .12, .88, .94) for y in (.84, .90))
+    if edge_columns < 2 or outside < 3:
+        return None
+
+    # A flat sign with a pill-shaped label used to pass the colour test.
+    # Locate the upper edge from several text-free columns and check that
+    # both sides widen below it. Avoid assumptions about absolute UI scale.
+    tops = []
+    for frac in (.38, .45, .52, .59):
+        x = int(w*frac)
+        for y in range(int(h*.66), int(h*.82)):
+            if all(paper(pixels[x, y+j]) for j in (0, 1, 3)):
+                tops.append(y)
+                break
+    if len(tops) < 2:
+        return None
+    top = int(median(tops))
+
+    def margins(y):
+        # Follow the paper from inside the bubble. A detached pale object
+        # outside it must not become the edge of the speech box.
+        def edge(start, step):
+            gap = 0
+            for x in range(start, start + step*int(w*.29), step):
+                if paper(pixels[x, y]):
+                    gap = 0
+                else:
+                    gap += 1
+                    if gap == 4:
+                        return x - gap*step
+            return w//2
+        return edge(int(.42*w), -1), edge(int(.58*w), 1)
+
+    # A line of text can break the paper run at the very point we used
+    # to measure. Take the outside envelope of neighbouring scanlines,
+    # with two supporting rows so a single bright pixel cannot widen it.
+    def envelope(ys):
+        left, right = zip(*(margins(y) for y in ys))
+        return sorted(left)[1], sorted(right)[-2]
+
+    upper = envelope(range(top, top+3))
+    lower = envelope(range(top+max(4, round(h*.031)), top+max(10, round(h*.092))))
+    rounded = (upper[0]-lower[0] >= 3 and lower[1]-upper[1] >= 3
+               and lower[1]-lower[0] > w*.32)
+    regions = []
+    centers = _choice_centers(image, (.60, .29, .89, .73), dialog=True, regions=regions)
+    if 1 <= len(centers) <= 5:
         if all(abs(x-centers[0][0]) < w*.085 for x, _ in centers):
-            return MenuLayout("dialog", tuple((p,) for p in centers))
-    if not centers:
+            if not rounded:
+                return None
+            # Store only local lettering masks, never a screenshot. Ignore
+            # small antialiasing shifts when comparing successive captures.
+            masks = []
+            for (cx, cy), (left, top_y, right, bottom_y) in zip(centers, regions):
+                # Full row, centred in a padded 144-bit stride. Exclude the
+                # rounded border and background, keep suffixes near the edges.
+                mask = 0
+                for y in range(top_y+2, bottom_y-2):
+                    for x in range(left+3, right-3):
+                        r, g, b = pixels[x, y]
+                        if r >= 140 and g >= 127 and b >= 94:
+                            mask |= 1 << ((y-cy+18)*144 + x-cx+72)
+                masks.append(mask)
+            return MenuLayout("dialog", tuple((p,) for p in centers), lettering=tuple(masks))
+    if not centers and rounded:
         marker = _continue_marker(image)
         if marker is not None:
             return MenuLayout("dialog_continue", ((marker,),))
-    return MenuLayout("dialog", ())
+    return MenuLayout("dialog", ()) if rounded else None
 
 
 def _continue_marker(image) -> Point | None:
@@ -57,7 +132,7 @@ def _continue_marker(image) -> Point | None:
     for y in range(round(h*.958), round(h*.992)):
         for x in range(round(w*.485), round(w*.515)):
             r, g, b = pixels[x, y]
-            if r >= 205 and g >= 165 and g-b >= 45 and 8 <= r-g <= 44:
+            if r >= 188 and g >= 153 and g-b >= 42 and 6 <= r-g <= 48:
                 points.append((x, y))
     if len(points) < 10:
         return None
@@ -67,7 +142,7 @@ def _continue_marker(image) -> Point | None:
     return round(median(xs)), round(median(ys))
 
 
-def _choice_centers(image, region: tuple[float, float, float, float]) -> list[Point]:
+def _choice_centers(image, region: tuple[float, float, float, float], *, dialog=False, regions=None) -> list[Point]:
     w, h = image.size
     pixels = image.load()
 
@@ -105,6 +180,7 @@ def _choice_centers(image, region: tuple[float, float, float, float]) -> list[Po
             bands[-1] = (bands[-1][0], b)
         else:
             bands.append((a, b))
+    rounded = []
     for a, b in bands:
         if not h*.026 <= b-a <= h*.075:
             continue
@@ -114,12 +190,43 @@ def _choice_centers(image, region: tuple[float, float, float, float]) -> list[Po
         if sum(lettering(pixels[x, y]) for x in range(l, r)
                for y in range(a+y0, b+y0)) < w*.026:
             continue
+        if dialog:
+            # Require lettering inside the band, not a patch of sky between two objects.
+            margin = max(2, (r-l)//10)
+            ink = sum(lettering(pixels[x, y]) for x in range(l+margin, r-margin)
+                      for y in range(a+y0+2, b+y0-2))
+            if ink < w*.026 or ink > (r-l)*(b-a)*.48:
+                continue
+            if regions is not None:
+                regions.append((l, a+y0, r, b+y0))
+            widths = [end-start for start, end in spans[a:b] if end > start]
+            rounded.append(min(widths[:2]) <= r-l-3 and min(widths[-2:]) <= r-l-3)
         centers.append(((l+r)//2, (a+b)//2+y0))
+    if dialog and not all(rounded):
+        return []
     return centers
 
 
+def detect_dialog(image, *, include_bubble=False) -> MenuLayout | None:
+    """Only take over play for a visible target, never for pale scenery alone."""
+    if image.width != SAMPLE_WIDTH or not 150 <= image.height <= 440:
+        return None
+    if image.height < 190:
+        # Very wide windows have only a few rows of pixels for the marker.
+        from dataclasses import replace
+        layout = _dialog_layout(image.resize((SAMPLE_WIDTH, 310)))
+        if layout:
+            layout = replace(layout, rows=tuple(
+                tuple((x, round(y*image.height/310)) for x,y in row) for row in layout.rows))
+    else:
+        layout = _dialog_layout(image)
+    return layout if layout and (layout.rows or include_bubble) else None
+
+
 def detect_layout(image) -> MenuLayout | None:
-    if image.width != SAMPLE_WIDTH or not 190 <= image.height <= 440:
+    if image.height < 190:
+        return detect_dialog(image, include_bubble=True)
+    if image.width != SAMPLE_WIDTH or image.height > 440:
         return None
     return _bag_layout(image) or _dialog_layout(image)
 

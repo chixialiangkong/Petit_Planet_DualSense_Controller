@@ -1,7 +1,7 @@
 """Menu layout coordinates and per-session selection state."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from .model import Button
 
@@ -24,6 +24,7 @@ class MenuLayout:
     rows: tuple[tuple[Point, ...], ...]
     categories: tuple[Point, ...] = ()
     grid_rows: tuple[tuple[Point, ...], ...] = ()
+    lettering: tuple[int, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,16 @@ def same_layout(old: MenuLayout, new: MenuLayout) -> bool:
             or tuple(map(len, old.grid_rows)) != tuple(map(len, new.grid_rows))
             or len(old.categories) != len(new.categories)):
         return False
+    if len(old.lettering) != len(new.lettering):
+        return False
+    for a, b in zip(old.lettering, new.lettering):
+        # Allow a pixel of drift around the detected centre. A new label at
+        # identical coordinates must invalidate the old confirmation.
+        if a != b and not any(
+                (shifted ^ b).bit_count() <= max(6, (shifted | b).bit_count() // 16)
+                for n in (0, -1, 1, 144, -144, 143, -143, 145, -145)
+                for shifted in (a << n if n >= 0 else a >> -n,)):
+            return False
     return all(abs(x-a) <= 4 and abs(y-b) <= 4
                for old_row, new_row in zip((*old.rows, *old.grid_rows, old.categories),
                                            (*new.rows, *new.grid_rows, new.categories))
@@ -72,9 +83,12 @@ class MenuSelection:
         self._cursor_anchor: Point | None = None
         self._digits_down: frozenset[int] = frozenset()
         self._pending: tuple[MenuFrame, float] | None = None
+        self._dialog_repeats: list[tuple[MenuFrame, float]] = []
+        self._dialog_frame: MenuFrame | None = None
 
     def cancel_confirm(self) -> None:
         self._pending = None
+        self._dialog_repeats.clear()
 
     @property
     def scroll_reference(self) -> tuple[int, MenuFrame] | None:
@@ -113,10 +127,54 @@ class MenuSelection:
             for col, point in enumerate(line)
         )
 
+    def _dialog_step(self, frame: MenuFrame, edges: frozenset[Button], confirm: bool,
+                     now: float, cursor: Point, close: bool) -> tuple[Point | None, bool, int]:
+        # Direction changes must work even during the button pulse cooldown.
+        prior = self._dialog_frame
+        rows = frame.layout.rows
+        if (self.kind != frame.layout.kind or prior is None or prior.bounds != frame.bounds
+                or prior.size != frame.size or not same_layout(prior.layout, frame.layout)):
+            self.reset()
+            self.kind = frame.layout.kind
+            if rows:
+                _, self._row, _ = self._nearest_cell(frame, cursor)
+        self._dialog_frame = frame
+        if close or not rows:
+            self.cancel_confirm()
+            return None, False, 0
+        point = None
+        if self.kind == "dialog":
+            direction = int(Button.DPAD_DOWN in edges) - int(Button.DPAD_UP in edges)
+            if direction:
+                self.cancel_confirm()
+                self._row = max(0, min(len(rows)-1, self._row + direction))
+                point = self._target(frame, rows[self._row][0])
+        if self._pending:
+            before, pressed = self._pending
+            if now - pressed > CONFIRM_TIMEOUT or not same_layout(before.layout, frame.layout):
+                self.cancel_confirm()
+        if confirm:
+            if self._pending is None:
+                self._pending = (frame, now)
+            elif len(self._dialog_repeats) < 3:
+                self._dialog_repeats.append((frame, now))
+        if self._pending:
+            before, pressed = self._pending
+            # Exactly one pulse per fresh capture. Never reuse the previous
+            # choice if the next screen moved, vanished or has different rows.
+            if (frame.captured_at > max(pressed, self._clicked_at)
+                    and now - self._clicked_at >= .08):
+                self._pending = self._dialog_repeats.pop(0) if self._dialog_repeats else None
+                self._clicked_at = now
+                return self._target(frame, rows[self._row][0]), True, 0
+        return point, False, 0
+
     def step(self, frame: MenuFrame, edges: frozenset[Button], confirm: bool,
              now: float, cursor: Point, *, close: bool = False,
              digits: frozenset[int] = frozenset(), sync_cursor: bool = False) -> tuple[Point | None, bool, int]:
         layout = frame.layout
+        if layout.kind in ("dialog", "dialog_continue"):
+            return self._dialog_step(frame, edges, confirm, now, cursor, close)
         if layout.kind != "bag_item" or not layout.grid_rows or close:
             return self._step(frame, edges, confirm, now, cursor, close=close,
                               digits=digits, sync_cursor=sync_cursor)

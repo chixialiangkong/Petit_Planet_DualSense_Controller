@@ -24,7 +24,7 @@ SOURCE_AUDIO_CONFIRMED = 3
 
 # Event families for cross-event deduplication (e.g., ToolSwing <-> TreeChop/MiningHit).
 _EVENT_FAMILY = {
-    "Footstep": "step",
+    "SlowWalk": "step", "Walk": "step", "Run": "step", "Footstep": "step",
     "JumpTakeoff": "jump",
     "Landing": "landing",
     "ToolSwing": "tool",
@@ -50,6 +50,18 @@ _FAMILY_WINDOW_S = {
     "build": 0.20,
     "ui": 0.14,
 }
+
+_BUILD_PLACE_ACTIONS = ("use_tool", "interact", "confirm_click")
+_BUILD_REMOVE_ACTIONS = (
+    "build_reclaim",
+    "build_tool_2",
+    "build_river_2",
+    "build_hill_2",
+    "build_undo",
+    "build_remove",
+    "cancel_build",
+    "close_ui",
+)
 
 # Synthetic fallback-only effect template for light tool operation swings.
 # Intentionally distinct from confirmed TreeChop/MiningHit: short, light, no R2 impact boost.
@@ -89,12 +101,16 @@ class DriverDecision:
     fallback_reason: str
     audio_silent: bool
     loopback_unsupported: bool
+    silent_assist: bool = False
 
 
 class SmartDriverController:
     """Chooses and stabilizes the active vibration driver with debounce, cooldown, and recovery."""
 
     SILENCE_MARK_S = 1.80
+    # 长期无有效音频 + 存在明确动作输入时才允许输入事件备用反馈。
+    # 短暂静音绝不降级（保留原有设计语义）。
+    LONG_SILENCE_S = 6.00
     FALLBACK_DEBOUNCE_S = 0.60
     RECOVER_STABLE_S = 1.50
     SWITCH_COOLDOWN_S = 2.00
@@ -155,11 +171,16 @@ class SmartDriverController:
         if rms >= max(0.00025, gate * 0.6):
             self._last_signal_at = now
 
+    def silence_seconds(self, now: float, capturing: bool) -> float:
+        if not capturing or self._capture_started_at is None:
+            return 0.0
+        ref = self._last_signal_at if self._last_signal_at is not None else self._capture_started_at
+        return max(0.0, now - ref)
+
     def is_audio_silent(self, now: float, capturing: bool) -> bool:
         if not capturing or self._capture_started_at is None:
             return False
-        ref = self._last_signal_at if self._last_signal_at is not None else self._capture_started_at
-        return (now - ref) >= self.SILENCE_MARK_S
+        return self.silence_seconds(now, capturing) >= self.SILENCE_MARK_S
 
     def evaluate(
         self,
@@ -171,6 +192,7 @@ class SmartDriverController:
         dll_available: bool,
         pid: int,
         capturing: bool,
+        action_evidence: bool = False,
     ) -> DriverDecision:
         mode = requested_mode if requested_mode in ("smart", "audio", "controller", "mixed", "event") else "smart"
         unsupported = self.runtime_loopback_unsupported or not self.loopback_supported
@@ -203,7 +225,7 @@ class SmartDriverController:
 
         # 2) Explicit audio or legacy event modes: honor user's choice strictly.
         if mode in ("audio", "event"):
-            want_audio = not bool(hard_reason)
+            want_audio = not bool(hard_reason) and (capturing or auto_recover or self._fail_count == 0)
             self._active = mode if (want_audio and (capturing or not self._last_error)) else "unavailable"
             self._using_fallback = False
             return DriverDecision(
@@ -278,6 +300,8 @@ class SmartDriverController:
         # Audio is potentially available (DLL loaded, OS supports loopback, valid PID).
         want_audio = capturing or auto_recover or self._fail_count == 0
         can_switch = (now - self._last_switch_at) >= self.SWITCH_COOLDOWN_S
+        long_silent = self.silence_seconds(now, capturing) >= self.LONG_SILENCE_S
+        silent_assist = bool(long_silent and action_evidence and allow_fallback)
 
         if capturing and self._fail_since is None:
             # Capture is healthy (even if temporarily silent -> stay in audio!).
@@ -287,6 +311,7 @@ class SmartDriverController:
                     self._active = "audio"
                     self._using_fallback = False
                     self._fallback_reason = ""
+                    self._last_error = ""
                     self._last_switch_at = now
             else:
                 self._active = "audio"
@@ -306,6 +331,12 @@ class SmartDriverController:
 
         active = self._active
         using_fb = self._using_fallback and allow_fallback
+        # 采集仍在运行但长期没有有效音频，且确实存在明确动作输入时，
+        # 允许输入事件备用反馈；不伪造任何咬钩/命中结果，音频恢复后平滑退出。
+        if silent_assist and capturing and self._fail_since is None:
+            self._using_fallback = True
+            self._fallback_reason = "游戏音频长期静默且有明确动作，启用输入事件备用反馈"
+            using_fb = True
         if not allow_fallback and not capturing and self._fail_since is not None:
             active = "unavailable"
             using_fb = False
@@ -318,6 +349,7 @@ class SmartDriverController:
             fallback_reason=self._fallback_reason if using_fb else self._last_error,
             audio_silent=silent,
             loopback_unsupported=unsupported,
+            silent_assist=bool(silent_assist and using_fb),
         )
 
 
@@ -365,7 +397,7 @@ class ActionEventArbiter:
                     return False, []
                 if source > prev_src:
                     # Higher-confidence audio confirmation supersedes fallback cue (e.g. TreeChop > ToolSwing).
-                    if prev_id in ("ToolSwing", "Footstep", "JumpTakeoff"):
+                    if prev_id in ("ToolSwing", "Footstep", "SlowWalk", "Walk", "Run", "JumpTakeoff"):
                         preempt.append(prev_id)
 
         self._recent[family] = (now, source, event_id)
@@ -389,9 +421,8 @@ class ControllerActionFallback:
         self._prev_actions: frozenset[str] = frozenset()
         self._next_step_at = 0.0
         self._was_moving = False
-        self._next_tool_pulse_at = 0.0
         self._tool_held_since = 0.0
-        self._sprint_latched = False
+        self._gait = 0
 
     @staticmethod
     def _scaled_effect(base: dict, *, gain_scale: float = 1.0, hz: int | None = None,
@@ -411,17 +442,19 @@ class ControllerActionFallback:
             eff["priority"] = priority
         return eff
 
+    def observe(self, actions):
+        """Remember held controls while audio owns output to avoid synthetic re-presses."""
+        self._prev_actions = actions
+
     def _tool_allowed(self, cfg: dict, action_gain_fn) -> bool:
         effects = cfg.get("effects", {})
+        # ToolSwing is now an independent switch. It must never be enabled or
+        # disabled as a side effect of chopping, mining, planting or watering.
+        eff = effects.get("ToolSwing")
+        if eff is not None:
+            return action_gain_fn(cfg, eff) > 0
         inter = cfg.get("tracks", {}).get("Interaction", {})
-        if not inter.get("enabled", True) or not inter.get("gain", 0):
-            return False
-        # Respect user switches: if user explicitly turned off all tool-related effects, stay silent.
-        tool_keys = ("TreeChop", "MiningHit", "FishingPull", "Watering", "Planting")
-        existing = [effects[k] for k in tool_keys if k in effects]
-        if existing and not any(action_gain_fn(cfg, e) > 0 for e in existing):
-            return False
-        return True
+        return bool(inter.get("enabled", True) and inter.get("gain", 0))
 
     def step(
         self,
@@ -435,6 +468,7 @@ class ControllerActionFallback:
         action_gain_fn,
         *,
         assist_only: bool = False,
+        gait: int | None = None,
     ) -> list[dict]:
         """Process one controller frame and return zero or more fallback effect dicts to play.
 
@@ -452,7 +486,7 @@ class ControllerActionFallback:
             self._was_moving = False
             self._next_step_at = 0.0
             self._tool_held_since = 0.0
-            self._sprint_latched = False
+            self._gait = 0
             if cfg.get("fallbackMenuConfirm", False) and "confirm_click" in rising:
                 ui_eff = effects.get("UIConfirm")
                 if ui_eff and action_gain_fn(cfg, ui_eff) > 0:
@@ -460,58 +494,33 @@ class ControllerActionFallback:
             return out
 
         # 2) Movement footsteps (slow walk / normal walk / sprint), stop immediately when idle.
-        mag = max(0.0, min(1.0, float(move_mag)))
-        if moving and mag <= 0.0:
-            mag = 0.75  # Legacy callers that pass moving=True without stick magnitude.
-
-        if not moving or mag < 0.24:
-            self._was_moving = False
-            self._next_step_at = 0.0
-            self._sprint_latched = False
-        else:
-            if "slow_walk" in actions:
-                self._sprint_latched = False
-            elif "sprint" in rising:
-                self._sprint_latched = not self._sprint_latched
-            sprinting = ("sprint" in actions) or self._sprint_latched
-            slow = "slow_walk" in actions or (not sprinting and mag < 0.48)
-
-            if not assist_only and not building:
-                step_eff = effects.get("Footstep")
-                if step_eff and action_gain_fn(cfg, step_eff) > 0:
-                    if not self._was_moving:
-                        # First step arrives slightly after movement onset so brief stick nudges don't buzz.
-                        self._next_step_at = now + 0.09
-                    if now >= self._next_step_at:
-                        if slow:
-                            cadence, scale, hz, ms = 0.48, 0.42, 68, 70
-                        elif sprinting:
-                            cadence, scale, hz, ms = 0.27, 0.85, 108, 85
-                        else:
-                            # Smoothly interpolate normal walk cadence with stick deflection.
-                            t = max(0.0, min(1.0, (mag - 0.48) / 0.52))
-                            cadence = 0.40 - 0.07 * t
-                            scale = 0.56 + 0.16 * t
-                            hz = int(round(84 + 14 * t))
-                            ms = 80
-                        out.append(self._scaled_effect(
-                            step_eff,
-                            gain_scale=scale,
-                            hz=hz,
-                            ms=ms,
-                            trigger="none",
-                            priority=30,
-                        ))
-                        self._next_step_at = now + cadence
-            self._was_moving = True
+        from .feedback_config import GAIT_EFFECT, next_gait
+        mag = move_mag if move_mag is not None else .75
+        if gait is None:
+            gait = next_gait(self._gait, actions, rising, moving and not building, mag)
+        if not gait:
+            self._next_step_at = 0.
+        elif not assist_only and not building:
+            step_eff = effects[GAIT_EFFECT[gait]]
+            if not self._was_moving:
+                self._next_step_at = now + .09
+            if now >= self._next_step_at:
+                t = max(0., min(1., (mag - .48) / .52))
+                cadence, scale = {1: (.48, .42), 2: (.40 - .07*t, .56 + .16*t),
+                                  3: (.27, .85)}[gait]
+                if action_gain_fn(cfg, step_eff):
+                    out.append(self._scaled_effect(step_eff, gain_scale=scale))
+                self._next_step_at = now + cadence
+        self._gait = gait
+        self._was_moving = bool(gait)
 
         # 3) Building mode operations.
         if building:
-            if any(a in rising for a in ("use_tool", "interact", "confirm_click")):
+            if any(a in rising for a in _BUILD_PLACE_ACTIONS):
                 eff = effects.get("BuildingPlace")
                 if eff and action_gain_fn(cfg, eff) > 0:
                     out.append(self._scaled_effect(eff, gain_scale=0.82, trigger="none"))
-            elif any(a in rising for a in ("build_remove", "cancel_build", "close_ui")):
+            elif any(a in rising for a in _BUILD_REMOVE_ACTIONS):
                 eff = effects.get("BuildingRemove")
                 if eff and action_gain_fn(cfg, eff) > 0:
                     out.append(self._scaled_effect(eff, gain_scale=0.78, trigger="none"))
@@ -523,8 +532,8 @@ class ControllerActionFallback:
             jump_eff = effects.get("JumpTakeoff")
             if jump_eff and action_gain_fn(cfg, jump_eff) > 0:
                 out.append(self._scaled_effect(jump_eff, gain_scale=0.78, trigger="none", priority=48))
-                # Pause footsteps briefly during jump arc.
-                self._next_step_at = max(self._next_step_at, now + 0.34)
+            # The physical jump arc does not depend on audio settings.
+            self._next_step_at = max(self._next_step_at, now + 0.34)
 
         # 5) Pickup / Interact cue (distinguished from moving-jump when A shares interact+vault).
         if "interact" in rising and not (vault_pressed and moving):
@@ -538,17 +547,14 @@ class ControllerActionFallback:
         if "use_tool" in actions:
             if "use_tool" in rising:
                 self._tool_held_since = now
-                self._next_tool_pulse_at = now + 0.48
+                # ONE light operation cue on the input edge only. Holding the
+                # tool button never produces a fabricated hit or a 480 ms loop.
                 if not assist_only and self._tool_allowed(cfg, action_gain_fn):
-                    out.append(dict(TOOL_SWING_TEMPLATE))
+                    template = effects.get("ToolSwing") or TOOL_SWING_TEMPLATE
+                    out.append(dict(template))
+                if not assist_only:
                     self._next_step_at = max(self._next_step_at, now + 0.24)
-            elif not assist_only and self._tool_held_since > 0 and now >= self._next_tool_pulse_at:
-                # Continuous rhythmic feedback while holding tool button (bounded gently).
-                if self._tool_allowed(cfg, action_gain_fn):
-                    out.append(self._scaled_effect(TOOL_SWING_TEMPLATE, gain_scale=0.72, ms=65))
-                self._next_tool_pulse_at = now + 0.48
         else:
             self._tool_held_since = 0.0
-            self._next_tool_pulse_at = 0.0
 
         return out

@@ -180,7 +180,7 @@ class MenuNavigationTests(unittest.TestCase):
             daemon.menu_capture.bag_seen = daemon.menu_capture.latest = frame
             daemon._menu_armed = True
             east = frozenset({Button.EAST})
-            # 短按 B 的场景点击在菜单内被清空；长按 B 发一次 Esc 并退出接管。
+            # 长按 B 的场景点击在菜单内被清空；短按 B 发一次 Esc 并退出接管。
             tapped, menu_click = daemon._route_menu_input(
                 Command(pressed=east), {"context_exit"}, {"phone"}, 10.0
             )
@@ -196,10 +196,17 @@ class MenuNavigationTests(unittest.TestCase):
                 Command(pressed=east), set(), {"phone"}, 10.02
             )
             self.assertNotIn("close_ui", tapped)
-            # 松开后可再次退出；用户自绑定的 close_ui 仍然生效。
+            # 菜单消失后保持长按，不得在探索帧再退出一次。
+            daemon.menu_capture.bag_seen = daemon.menu_capture.latest = None
+            tapped, _ = daemon._route_menu_input(Command(pressed=east), set(), {"phone"}, 10.03)
+            self.assertNotIn("phone", tapped)
+            # 松开后可再次退出，默认短按 close_ui 发一次 Esc。
             daemon._route_menu_input(Command(), set(), set(), 10.04)
             self.assertFalse(daemon._menu_b_exit_latched)
             daemon.menu_capture.bag_seen = daemon.menu_capture.latest = frame
+            daemon._menu_armed = True
+            tapped, _ = daemon._route_menu_input(Command(), {"context_exit"}, set(), 10.05)
+            self.assertFalse(tapped)
             tapped, _ = daemon._route_menu_input(Command(), {"close_ui"}, set(), 10.06)
             self.assertIn("close_ui", tapped)
 

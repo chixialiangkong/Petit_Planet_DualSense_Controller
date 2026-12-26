@@ -36,7 +36,10 @@ WM_DESTROY = 0x0002
 WM_NULL = 0x0000
 
 IDM_OPEN = 1                     # 右键菜单：打开工作台
-IDM_EXIT = 2                     # 右键菜单：退出
+IDM_EXIT = 2                     # 右键菜单：完全退出
+IDM_TOGGLE = 3                   # 右键菜单：暂停 / 恢复映射
+IDM_RESCAN = 4                   # 右键菜单：重新扫描设备
+IDM_RESTART_SERVICE = 5          # 右键菜单：重启映射服务
 
 MF_STRING = 0x0000
 MF_SEPARATOR = 0x0800
@@ -171,6 +174,22 @@ def _makeintresource(value: int):
     return ctypes.cast(ctypes.c_void_p(value), wintypes.LPCWSTR)
 
 
+def request_tray_exit(pid: int) -> bool:
+    """Ask the recorded PetitPad tray to exit normally, even without HTTP."""
+    user32, _ = _load_libraries()
+    if not user32 or type(pid) is not int or pid <= 0:
+        return False
+    user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowExW.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    hwnd = None
+    while hwnd := user32.FindWindowExW(HWND_MESSAGE, hwnd, "PetitPadTrayWnd", None):
+        owner = wintypes.DWORD()
+        if user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner)) and owner.value == pid:
+            return bool(user32.PostMessageW(hwnd, WM_COMMAND, IDM_EXIT, 0))
+    return False
+
+
 class TrayIcon:
     """Windows 托盘图标。start() 非阻塞；stop() 会移除图标并结束线程。"""
 
@@ -178,14 +197,22 @@ class TrayIcon:
         self,
         on_open: Callable[[], None] | None = None,
         on_exit: Callable[[], None] | None = None,
-        tip: str = "PetitPad · 星布谷地手柄映射\n左键打开工作台 / 右键退出",
+        tip: str = "PetitPad · 星布谷地手柄映射\n关闭工作台后后台继续运行 · 右键管理或完全退出",
         *,
+        on_toggle: Callable[[], None] | None = None,
+        on_rescan: Callable[[], None] | None = None,
+        on_restart_service: Callable[[], None] | None = None,
+        is_enabled: Callable[[], bool] | None = None,
         user32=None,
         shell32=None,
         icon_path: str | Path | None = None,
     ) -> None:
         self.on_open = on_open
         self.on_exit = on_exit
+        self.on_toggle = on_toggle
+        self.on_rescan = on_rescan
+        self.on_restart_service = on_restart_service
+        self.is_enabled = is_enabled
         self.tip = tip
         self._user32 = user32
         self._shell32 = shell32
@@ -352,6 +379,12 @@ class TrayIcon:
             cmd = int(wparam) & 0xFFFF
             if cmd == IDM_OPEN:
                 self._safe_callback(self.on_open)
+            elif cmd == IDM_TOGGLE:
+                self._safe_callback(self.on_toggle)
+            elif cmd == IDM_RESCAN:
+                self._safe_callback(self.on_rescan)
+            elif cmd == IDM_RESTART_SERVICE:
+                self._safe_callback(self.on_restart_service)
             elif cmd == IDM_EXIT:
                 self._safe_callback(self.on_exit)
             return 0
@@ -369,8 +402,20 @@ class TrayIcon:
         try:
             hmenu = user32.CreatePopupMenu()
             user32.AppendMenuW(hmenu, MF_STRING, IDM_OPEN, "打开工作台")
+            if self.on_toggle is not None:
+                enabled_now = True
+                if self.is_enabled is not None:
+                    try:
+                        enabled_now = bool(self.is_enabled())
+                    except Exception:
+                        enabled_now = True
+                user32.AppendMenuW(hmenu, MF_STRING, IDM_TOGGLE, "暂停映射" if enabled_now else "恢复映射")
+            if self.on_rescan is not None:
+                user32.AppendMenuW(hmenu, MF_STRING, IDM_RESCAN, "重新扫描设备")
+            if self.on_restart_service is not None:
+                user32.AppendMenuW(hmenu, MF_STRING, IDM_RESTART_SERVICE, "重启映射服务")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
-            user32.AppendMenuW(hmenu, MF_STRING, IDM_EXIT, "退出 PetitPad")
+            user32.AppendMenuW(hmenu, MF_STRING, IDM_EXIT, "完全退出 PetitPad")
             pt = wintypes.POINT()
             user32.GetCursorPos(ctypes.byref(pt))
             user32.SetForegroundWindow(hwnd)

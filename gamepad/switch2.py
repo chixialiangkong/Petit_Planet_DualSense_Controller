@@ -44,6 +44,22 @@ def rumble_packet(left: float, right: float, sequence: int) -> bytes:
 NEUTRAL = rumble_packet(0., 0., 0)
 
 
+def rumble_levels(packet: bytes) -> tuple[float, float]:
+    """Decode the amplitudes actually encoded in a report back to 0..1 levels.
+
+    The device-layer runaway guard must track what was encoded, not the desired
+    mixer value (which can be overwritten by a later target before the write).
+    """
+    scale = 26000 >> 6
+
+    def level(offset: int) -> float:
+        frame = int.from_bytes(packet[offset + 1:offset + 6], "little")
+        amplitude = (frame >> 10) & 0x3FF
+        return min(1., max(0., amplitude / scale))
+
+    return level(1), level(17)
+
+
 def _parent(cm, path, levels):
     # Interface symbolic links contain the instance ID before the interface GUID.
     instance = path[4:].split("#{", 1)[0].replace("#", "\\")

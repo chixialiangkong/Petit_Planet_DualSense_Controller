@@ -16,7 +16,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+import hashlib
+import re
 
+from .mobapad_chitu import CHITU_PID, is_mobapad_chitu
 from .pxn_p50s import PXN_P50S_ID, match_pxn_p50s
 
 BETOP_VID = 0x20BC
@@ -42,7 +45,10 @@ _KP50_NAME_TOKENS = (
     "kp50",
 )
 
-DEVICE_PRESETS = ("auto", "generic_xinput", BETOP_KUNPENG50_ID, PXN_P50S_ID, "dualsense", "switch_pro")
+DEVICE_PRESETS = (
+    "auto", "generic_xinput", BETOP_KUNPENG50_ID, PXN_P50S_ID,
+    "dualsense", "switch_pro", "mobapad_chitu",
+)
 
 CALIBRATION_STEPS = (0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40)
 
@@ -140,21 +146,165 @@ def is_betop_kunpeng50(vid: int = 0, pid: int = 0, product_name: str = "") -> bo
     return any(tok in compact for tok in _KP50_NAME_TOKENS)
 
 
-def device_profile_key(device=None, reader=None) -> str:
-    """Build a stable, privacy-safe per-device key (no serial numbers or file paths)."""
+def legacy_device_profile_key(device=None, reader=None) -> str:
+    """旧版通用键，仅用于读取历史配置，不用于新设备写入。"""
+    if device is None and reader is None:
+        return ""
     vid = int(getattr(device, "vid", 0) or getattr(reader, "vid", 0) or 0)
     pid = int(getattr(device, "pid", 0) or getattr(reader, "pid", 0) or 0)
     transport = str(getattr(device, "transport", "") or getattr(reader, "transport", "") or "")
-    kind = str(getattr(reader, "feedback_kind", "") or transport or "unknown")
-    if vid and pid:
-        return f"{kind}:{vid:04x}:{pid:04x}"
-    name = _compact(str(getattr(device, "name", "") or getattr(reader, "feedback_name", "") or getattr(reader, "name", "") or ""))
+    raw_kind = str(getattr(reader, "feedback_kind", "") or transport or "unknown").casefold()
+    kind = re.sub(r"[^a-z0-9_-]+", "", raw_kind)[:16] or "unknown"
+    return f"{kind}:{vid:04x}:{pid:04x}" if vid and pid else f"{kind}:slot{int(getattr(device, 'index', 0) or 0)}"
+
+
+_BRAND_TOKENS = ("mobapad", "chitu", "flydigi", "betop", "kunpeng", "pxn",
+                 "gamesir", "8bitdo", "guli", "dualsense", "dualsense_bt",
+                 "switch_pro", "switch2_pro", "xbox")
+
+
+def device_profile_key(device=None, reader=None) -> str:
+    """Stable, privacy-safe key that does not collide on generic Xbox VID/PID.
+
+    Identity evidence is limited to a brand token from the product name or a
+    one-way digest of an existing local identity; raw serial/path is never
+    stored. Without such evidence the legacy generic key is kept for migration.
+    """
+    if device is None and reader is None:
+        return ""
+    vid = int(getattr(device, "vid", 0) or getattr(reader, "vid", 0) or 0)
+    pid = int(getattr(device, "pid", 0) or getattr(reader, "pid", 0) or 0)
+    transport = str(getattr(device, "transport", "") or getattr(reader, "transport", "") or "")
+    raw_kind = str(getattr(reader, "feedback_kind", "") or transport or "unknown").casefold()
+    kind = re.sub(r"[^a-z0-9_-]+", "", raw_kind)[:16] or "unknown"
+    legacy = legacy_device_profile_key(device, reader)
+    raw_name = str(
+        getattr(device, "name", "")
+        or getattr(reader, "feedback_name", "")
+        or getattr(reader, "name", "")
+        or ""
+    ).casefold()
+    # XInput 的 "xinput:0" 只是本次连接的槽位路由，不是实体身份。若把它
+    # 哈希后当作身份，同槽轮换的不同品牌会继承彼此的校准参数。
+    def stable_identity(value) -> str:
+        text = str(value or "")
+        return "" if re.fullmatch(r"xinput:\d+", text, flags=re.IGNORECASE) else text
+
+    serial = str(getattr(device, "serial", "") or "")
+    identity = serial or stable_identity(getattr(device, "path", "")) \
+        or stable_identity(getattr(reader, "path", ""))
+    evidence = ""
+    if identity:
+        digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
+        evidence = "id_" + digest
+    else:
+        token = next((t for t in _BRAND_TOKENS if t in raw_name), "")
+        if token and not (token == "xbox" and raw_name.strip() == "xbox 360 controller"):
+            evidence = token
+    # 中文商品名（飞智八爪鱼、盖世小鸡等）不含品牌 token，但仍然是稳定的
+    # 实体证据；只有在完全没有名称与路径时才回退到通用 VID/PID 键。
+    raw_name_for_evidence = str(
+        getattr(device, "name", "")
+        or getattr(reader, "feedback_name", "")
+        or getattr(reader, "name", "")
+        or ""
+    ).strip().casefold()
+    # "Xbox 360 Controller" 是历史通用键，保留旧键兼容既有配置。
+    if (not evidence and raw_name_for_evidence
+            and raw_name_for_evidence not in (
+                "xinput", "controller", "gamepad", "手柄", "xbox 360 controller")):
+        evidence = "name_" + hashlib.sha256(
+            raw_name_for_evidence.encode("utf-8")).hexdigest()[:12]
+    if evidence and vid and pid:
+        return f"{legacy}:{evidence}"[:64]
+    if not evidence and vid and pid:
+        return legacy  # 无可区分证据时保持旧键，兼容历史配置
+    if evidence and not vid:
+        return f"{legacy}:{evidence}"[:64]
+    raw_name = str(
+        getattr(device, "name", "")
+        or getattr(reader, "feedback_name", "")
+        or getattr(reader, "name", "")
+        or ""
+    )
+    name = _compact(raw_name)
     slot = getattr(device, "index", None)
     if slot is None:
         slot = getattr(reader, "index", 0)
     if name:
-        return f"{kind}:{name[:32]}"
+        if name.isascii() and re.fullmatch(r"[a-z0-9]+", name):
+            return f"{kind}:{name[:32]}"
+        ascii_part = "".join(ch for ch in name if ch.isascii() and ch.isalnum())[:16]
+        digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+        slug = f"{ascii_part}_{digest}" if ascii_part else f"name_{digest}"
+        return f"{kind}:{slug}"[:64]
     return f"{kind}:slot{int(slot or 0)}"
+
+
+def chitu_profile_key(device):
+    """Do not bind a trigger override to a shared Xbox VID/PID or a reusable slot."""
+    if device is None:
+        return ""
+    identity = getattr(device, "serial", "") or getattr(device, "path", "") or getattr(device, "session_key", "")
+    if not identity:
+        return ""
+    fields = (getattr(device, "vid", 0), getattr(device, "pid", 0), getattr(device, "name", ""), identity)
+    prefix = "chitu:" if getattr(device, "serial", "") or getattr(device, "path", "") else "session:"
+    return prefix + hashlib.sha256(repr(fields).casefold().encode()).hexdigest()[:24]
+
+
+# --- 输入稳定性策略：与震动渲染预设完全独立 ---------------------------------
+# 输入保护只回答一个问题：这个实体设备是否需要魔派赤兔专用扳机防抖。
+# 它绝不读取“震动预设”相关配置（devicePreset / devicePresets / xinputProfiles），
+# 因此保存震动设置、继承旧北通/Xbox 震动配置都不可能改变 LT/RT 输入行为。
+INPUT_PROFILE_KEY = "inputProfiles"          # 新版：用户显式指定的输入覆盖项
+LEGACY_INPUT_PROFILE_KEY = "deviceInputProfiles"  # 迁移来源（若历史版本曾使用）
+
+
+def resolve_input_profile(cfg: dict, *, device=None, reader=None) -> tuple[str, str]:
+    """Resolve the *input stability* profile independently of vibration presets.
+
+    Priority (highest first):
+      1. An explicit input override bound to this exact physical device identity.
+      2. Reliable 赤兔 identity from the product name (never from generic VID/PID).
+      3. Generic input policy.
+
+    Vibration configuration (``devicePreset`` / ``devicePresets`` /
+    ``xinputProfiles``) is deliberately never consulted here. This guarantees
+    that changing vibration strength, preset or grip switches can never enable
+    or disable 赤兔 LT/RT release protection.
+    """
+    # 1a) 当前会话中用户对手柄的明确手动选择（会话级，断开重连自然清除）。
+    #     这是用户“当前连接会话中的明确手动选择”，优先级高于自动识别。
+    session_override = getattr(device, "input_profile_override", None)
+    if session_override == CHITU_PID:
+        return CHITU_PID, "manual"
+    if session_override == "generic":
+        return "generic", "manual"
+
+    # 1b) Explicit per-physical-device input override only. 需要稳定实体身份，
+    #    不接受通用 VID/PID 键，否则其他 Xbox 手柄会串用赤兔保护。
+    key = chitu_profile_key(device)
+    overrides = cfg.get(INPUT_PROFILE_KEY) or {}
+    if key:
+        explicit = overrides.get(key)
+        if explicit == "generic":
+            return "generic", "manual"
+        if explicit == CHITU_PID:
+            return CHITU_PID, "manual"
+
+    # 2) Reliable 赤兔 identity from product name. 通用 045E:028E 不参与判定。
+    name = str(
+        getattr(device, "name", "")
+        or getattr(reader, "feedback_name", "")
+        or getattr(reader, "name", "")
+        or ""
+    )
+    if is_mobapad_chitu(name):
+        return CHITU_PID, "auto"
+
+    # 3) Generic input policy.
+    return "generic", "auto"
 
 
 def resolve_device_preset(cfg: dict, *, device=None, reader=None) -> tuple[str, str]:
@@ -166,11 +316,23 @@ def resolve_device_preset(cfg: dict, *, device=None, reader=None) -> tuple[str, 
     3. Auto-detection from VID/PID/name/kind
     """
     dev_key = device_profile_key(device, reader)
-    per_device = (cfg.get("devicePresets") or {}).get(dev_key)
-    if per_device in DEVICE_PRESETS and per_device != "auto":
+    legacy_key = legacy_device_profile_key(device, reader)
+    presets = cfg.get("devicePresets") or {}
+    scoped = presets.get(chitu_profile_key(device))
+    if scoped in DEVICE_PRESETS and scoped != "auto":
+        return scoped, "manual"
+    per_device = presets.get(dev_key)
+    # 旧配置兼容：只有用户没有对当前设备键显式选择 auto 时才沿用旧通用键。
+    # 明确选择 auto 后立即按真实身份重新识别，不受历史通用配置影响。
+    if (scoped is None and per_device != "auto" and legacy_key != dev_key
+            and per_device in (None,)):
+        legacy_preset = presets.get(legacy_key)
+        if legacy_preset in DEVICE_PRESETS and legacy_preset not in ("auto", CHITU_PID):
+            per_device = legacy_preset
+    if scoped != "auto" and per_device in DEVICE_PRESETS and per_device not in ("auto", CHITU_PID):
         return per_device, "manual"
     global_preset = cfg.get("devicePreset", "auto")
-    if global_preset in DEVICE_PRESETS and global_preset != "auto":
+    if scoped != "auto" and global_preset in DEVICE_PRESETS and global_preset not in ("auto", CHITU_PID):
         return global_preset, "manual"
 
     vid = int(getattr(device, "vid", 0) or getattr(reader, "vid", 0) or 0)
@@ -178,10 +340,11 @@ def resolve_device_preset(cfg: dict, *, device=None, reader=None) -> tuple[str, 
     name = str(getattr(device, "name", "") or getattr(reader, "feedback_name", "") or getattr(reader, "name", "") or "")
     if is_betop_kunpeng50(vid, pid, name):
         return BETOP_KUNPENG50_ID, "auto"
+    if is_mobapad_chitu(name, vid, pid):
+        return CHITU_PID, "auto"
     pxn_custom = (cfg.get("pxn") or {}).get("customIds") or ()
     if match_pxn_p50s(vid, pid, name, custom_ids=pxn_custom):
         return PXN_P50S_ID, "auto"
-
     kind = str(getattr(reader, "feedback_kind", "") or "")
     if kind in ("dualsense", "dualsense_bt"):
         return "dualsense", "auto"
@@ -262,7 +425,7 @@ BETOP_ACTION_PROFILES: dict[str, dict] = {
 }
 
 
-def betop_effect_for(base_effect: dict, *, variant: str = "") -> dict:
+def betop_effect_for(base_effect: dict, *, variant: str = "", stock=None) -> dict:
     """Merge BETOP Kunpeng 50 ERM tuning onto an effect while preserving user enabled/gain/track."""
     key = variant or base_effect.get("id", "")
     override = BETOP_ACTION_PROFILES.get(key)
@@ -274,6 +437,13 @@ def betop_effect_for(base_effect: dict, *, variant: str = "") -> dict:
         return merged
     for field in ("wave", "hz", "endHz", "ms", "left", "right", "attack", "decay", "sustain", "release", "repeats"):
         merged[field] = override[field]
+    # Apply each channel's edit relative to the factory baseline, once.
+    for side, base in zip(("left", "right"), stock or (1., 1.)):
+        value = base_effect.get(side, base)
+        if not value:
+            merged[side] = 0.
+        elif base and value != base:
+            merged[side] = min(1., merged[side] * value / base)
     merged["trigger"] = "none"  # XInput does not support DualSense adaptive triggers.
     return merged
 
@@ -283,7 +453,7 @@ def betop_preview_effect(action_key: str, cfg: dict) -> dict:
     profile = BETOP_ACTION_PROFILES.get(action_key)
     if profile is None:
         raise ValueError("未知的北通试听动作：" + str(action_key))
-    base_id = profile["id"]
+    base_id = {"FootstepSlow": "SlowWalk", "Footstep": "Walk", "FootstepSprint": "Run"}.get(action_key, profile["id"])
     base = cfg.get("effects", {}).get(base_id) or cfg["effects"]["UIConfirm"]
     eff = dict(base)
     eff.update(profile)

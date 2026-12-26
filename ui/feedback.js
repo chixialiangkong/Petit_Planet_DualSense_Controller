@@ -19,8 +19,8 @@
   const all = q => [...panel.querySelectorAll(q)];
   const pages = ["设备与反馈", "波形与情境", "自适应扳机", "采音与调试", "震动控制"];
   const pageOrder = [4, 0, 1, 2, 3];
-  const tracks = {Movement:"移动", Interaction:"交互", Impact:"冲击", Environment:"环境", Interface:"界面", Trigger:"扳机"};
-  const groups = {movement:"移动与脚步", collection:"采集与工具", farming:"种植与浇水", building:"建造与拆除", fishing:"钓鱼", impact:"碰撞与落地", interface:"界面交互", environment:"环境触觉"};
+  const tracks = {Movement:"移动", Interaction:"交互", Impact:"冲击", Interface:"界面", Trigger:"扳机"};
+  const groups = {movement:"移动与脚步", collection:"采集与工具", farming:"种植与浇水", building:"建造与拆除", fishing:"钓鱼", impact:"碰撞与落地", interface:"界面交互"};
   const driverModes = {
     smart: "智能自动模式（推荐）",
     audio: "音频驱动",
@@ -51,7 +51,8 @@
     betop_kunpeng_50: "北通鲲鹏 50",
     pxn_p50s: "莱仕达 PXN-P50S",
     dualsense: "DualSense",
-    switch_pro: "Switch Pro"
+    switch_pro: "Switch Pro",
+    mobapad_chitu: "魔派赤兔"
   };
   const betopQuickLabels = {
     soft: "轻柔模式",
@@ -74,11 +75,30 @@
   const calLevels = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40];
   let cfg, state, samples, timer, page = 4, selection = "TreeChop", dirty = false, busy = false, waveSeq = 0, lastCaps = "", diagResult = null;
   let calState = {running: false, side: "left", index: -1, lastLevel: 0.18, token: 0};
+  let calTimer = null, calWake = null;
+
+  function stopCalibration(notifyBackend = true){
+    const wasActive = calState.running || calTimer !== null || !!state?.calibrating;
+    calState.running = false;
+    calState.token += 1;
+    if(calTimer !== null){
+      clearTimeout(calTimer);
+      calTimer = null;
+    }
+    if(calWake){
+      const wake = calWake;
+      calWake = null;
+      wake();
+    }
+    if(notifyBackend && wasActive){
+      api("calibrate", {stop: true}).catch(() => {});
+    }
+  }
 
   const esc = s => String(s ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
   const api = async (op, body = {}) => {
     const data = await workbenchApi.post("/api/feedback/" + op, body);
-    if (!data || data.error) throw Error(data?.error || "请求失败，请检查 PetitPad 是否仍在运行");
+    if (!data || data.error || data.ok === false && op !== "diagnose") throw Error(data?.error || "请求失败，请检查 PetitPad 是否仍在运行");
     return data;
   };
   function note(s, isError = false){
@@ -109,8 +129,10 @@
 
   const routes = {none:"关闭", l2:"L2", r2:"R2", both:"双侧"};
   const mainActions = {
-    Footstep:"走路与奔跑", JumpTakeoff:"起跳与翻越", Landing:"落地",
-    TreeChop:"砍树", MiningHit:"采矿", FishingBite:"鱼上钩", FishingPull:"收线"
+    SlowWalk:"慢走", Walk:"正常走路", Run:"奔跑",
+    JumpTakeoff:"起跳与翻越", Landing:"落地",
+    ToolSwing:"工具挥动（仅开始一下）", TreeChop:"砍树", MiningHit:"采矿",
+    FishingCast:"抛竿", FishingBite:"鱼上钩", FishingPull:"收线"
   };
 
   function diagMarkup(){
@@ -136,9 +158,11 @@
   }
 
   function selectedPresetValue(){
+    if(state?.deviceSession) return state.devicePresetSource === "manual" ? state.activeDevicePreset : "auto";
+    if(state?.devicePresetSource === "manual" && state.activeDevicePreset === "mobapad_chitu") return "mobapad_chitu";
     const key = state?.deviceKey || "";
-    if(key && cfg?.devicePresets?.[key]) return cfg.devicePresets[key];
-    return cfg?.devicePreset || "auto";
+    if(key && cfg?.devicePresets?.[key] && cfg.devicePresets[key] !== "mobapad_chitu") return cfg.devicePresets[key];
+    return cfg?.devicePreset === "mobapad_chitu" ? "auto" : cfg?.devicePreset || "auto";
   }
 
   function isBetopPanelVisible(){
@@ -206,6 +230,28 @@
     </section>`;
   }
 
+  const xFields = ["xinputStart","xinputRight","xinputCurve","xinputSeparate"];
+  function xProfileKey(){
+    const key = state?.deviceKey || "";
+    return /^xinput:(?!slot\d+$)[a-z0-9:_-]{1,56}$/.test(key) ? key : "";
+  }
+  function effectiveXProfile(key){
+    if(!key) return cfg;
+    return cfg.xinputProfiles?.[key] ?? cfg.xinputProfiles?.[state?.xinputLegacyKey] ?? cfg;
+  }
+  function syncXProfile(){
+    const key = xProfileKey(), profile = effectiveXProfile(key);
+    for(const name of xFields){
+      const el = panel.querySelector('[data-bind="'+name+'"]');
+      if(!el) continue;
+      if(el.type === "checkbox") el.checked = profile[name];
+      else el.value = profile[name];
+      if(el.type === "range") el.nextElementSibling.value = Math.round(profile[name]*100)+"%";
+      if(name === "xinputRight") el.disabled = !profile.xinputSeparate;
+    }
+    return key;
+  }
+
   function controls(){
     const row = (id, name) => {
       const base = "effects." + id;
@@ -213,9 +259,7 @@
       return `<div class="fb-action-line" data-effect="${id}"${jump ? " data-jump" : ""}>
         ${control(base + ".enabled", name)}
         ${control(base + ".gain", "", pct, name + "强度")}
-        ${id === "Footstep" && !["event", "controller"].includes(cfg.mode)
-            ? '<span class="fb-no-route">跟随音频</span>'
-            : control(base + ".trigger", "", routes, name + "关联扳机")}
+        ${control(base + ".trigger", "", routes, name + "关联扳机")}
         <button type="button" data-edit="${id}" aria-label="编辑${name}波形">编辑</button>
       </div>`;
     };
@@ -243,7 +287,7 @@
       <div class="fb-live-head">
         <h2>实时震动状态与北通诊断</h2>
         <div class="fb-row">
-          <label class="fb-preset-inline"><span>设备预设</span><select id="fb-device-preset">${Object.entries(devicePresetLabels).map(([k, v]) => `<option value="${k}" ${k === chosenPreset ? "selected" : ""}>${v}</option>`).join("")}</select></label>
+          <label class="fb-preset-inline"><span>设备预设</span><select id="fb-device-preset" data-session="${esc(state?.deviceSession || "")}">${Object.entries(devicePresetLabels).map(([k, v]) => `<option value="${k}" ${k === chosenPreset ? "selected" : ""}>${v}</option>`).join("")}</select></label>
           ${action("diagnose", "检测震动问题", "primary")}
           ${diagResult ? action("copyDiag", "复制诊断报告") : ""}
         </div>
@@ -257,15 +301,14 @@
       <section class="fb-actions-panel">
         <h2>动作震动</h2>
         <div class="fb-action-line fb-column-names" aria-hidden="true"><span>动作</span><span>强度</span><span>关联扳机</span><span>波形</span></div>
-        ${row("Footstep", mainActions.Footstep)}
         <div class="fb-jump">${control("jump", "跳跃总开关")}<span>同时控制起跳和落地</span></div>
-        ${Object.entries(mainActions).slice(1).filter(([id]) => cfg.effects[id]).map(([id, name]) => row(id, name)).join("")}
+        ${Object.entries(mainActions).filter(([id]) => cfg.effects[id]).map(([id, name]) => row(id, name)).join("")}
         <details class="fb-other">
-          <summary>其他动作与环境音效</summary>
-          <p>建造、拾取等基础动作在备用模式下也可直接响应；其他环境音效需在混合或事件模式下匹配样本。</p>
-          ${Object.values(cfg.effects).filter(e => !(e.id in mainActions)).map(e => row(e.id, e.name)).join("")}
+          <summary>其他动作与界面提示</summary>
+          <p>建造、拾取等基础动作在备用模式下也可直接响应。已关闭的动作不会通过背景音播放。</p>
+          ${Object.values(cfg.effects).filter(e => e.id !== "Footstep" && !(e.id in mainActions)).map(e => row(e.id, e.name)).join("")}
         </details>
-        <p>所有驱动模式统一遵守以上动作开关。只想保留握把时，将关联扳机设为「关闭」。</p>
+        <p>慢走、正常走路、奔跑、抛竿、上钩、收线、工具挥动均为独立开关与独立强度，互不影响；关闭任一动作不会静音其他动作。咬钩和收线可由游戏音效或已校准的局部图标确认。脚步、工具和钓鱼独立控制。</p>
       </section>
       <div class="fb-col">
         <section>
@@ -273,10 +316,24 @@
           ${control("enabled", "自动触觉反馈")}
           ${control("gain", "全局强度", pct)}
           ${control("mode", "驱动模式", driverModes)}
+          ${control("fishingVision", "钓鱼局部画面辅助（需校准）")}
+          <p id="fb-vision-info" role="status"></p>
+          <details class="fb-vision">
+            <summary>校准钓鱼图标</summary>
+            <p>选择只包含完整游戏客户区的截图。选择图标出现的阶段，在预览图上拖框选中固定提示图标。咬钩图标需要先消失再出现。分辨率比例或界面布局变化后请重新校准。</p>
+            <p>截图仅在浏览器内预览。校准会立即保存在本机，仅保留区域坐标和 24×16 灰度模板。请另行保存辅助开关。</p>
+            <select aria-label="校准阶段" id="fb-vision-phase">
+              <option value="wait">咬钩提示</option><option value="cast">抛竿后等待提示</option>
+              <option value="reel">收线提示</option>
+            </select>
+            <input aria-label="选择游戏客户区截图" type="file" accept="image/png,image/jpeg,image/webp" id="fb-vision-file">
+            <canvas id="fb-vision-preview" hidden style="width:100%;touch-action:none;cursor:crosshair"></canvas>
+            <div class="fb-row">${action("visionSave","保存图标")}${action("visionClear","清除本阶段图标")}</div>
+          </details>
           ${control("autoRecover", "自动故障恢复")}
           ${control("allowFallback", "允许使用备用震动")}
           ${control("fallbackMenuConfirm", "菜单确认轻震（备用）")}
-          ${control("pause", "游戏失焦时暂停")}
+          <p>游戏失去焦点后自动暂停。手动试听可独立使用。</p>
           <p id="fb-quick-hint"></p>
         </section>
         <section>
@@ -284,7 +341,9 @@
           ${channel("left", "左握把")}${channel("right", "右握把")}
           <div id="fb-xinput" hidden>
             ${control("xinputCurve", "震动曲线", {auto:"自动识别", linear:"标准", boost:"弱震增强"})}
-            ${control("xinputStart", "马达起振强度", [0, .40, .01])}
+            ${control("xinputSeparate", "左右起振分别设置")}
+            ${control("xinputRight", "右侧起振强度（分开时生效）", [0, .40, .01])}
+            ${control("xinputStart", "通用起振强度（分开时为左侧）", [0, .40, .01])}
             <p id="fb-curve"></p>
           </div>
           <p id="fb-switch" hidden></p>
@@ -323,7 +382,15 @@
       const effect = cfg.effects[line.dataset.effect];
       const blocked = line.hasAttribute("data-jump") && !cfg.jump;
       const track = cfg.tracks[effect.track];
-      const silent = !track.enabled || !track.gain;
+      // 钓鱼三阶段是独立动作，不受逻辑轨道或自适应扳机开关影响。
+      const independent = ["FishingCast", "FishingBite", "FishingPull"].includes(line.dataset.effect);
+      const silent = !independent && (!track.enabled || !track.gain);
+      const label = line.querySelector("label span");
+      if(label){
+        label.dataset.title ??= label.textContent;
+        label.textContent = label.dataset.title + (silent ? "（" + tracks[effect.track] + "组已静音）" :
+          blocked ? "（跳跃总开关关闭）" : "");
+      }
       if(silent && effect.enabled && !muted.includes(tracks[effect.track])) muted.push(tracks[effect.track]);
       line.querySelector('[type="checkbox"]').disabled = blocked;
       line.querySelectorAll("select, [type=range]").forEach(el => {
@@ -337,6 +404,7 @@
     const hasSideTest = ["xinput", "switch_pro", "switch2_pro", "ds4", "dualsense_bt"].includes(state?.deviceKind);
     const betopCard = $("#fb-betop-card");
     if(betopCard) betopCard.hidden = !betopOn;
+    const model = syncXProfile();
     $("#fb-xinput").hidden = !xinput || betopOn;
     $("#fb-switch").hidden = !(isSwitch || ["ds4", "dualsense_bt"].includes(state?.deviceKind));
     $("#fb-switch").textContent = state?.deviceKind === "switch2_pro"
@@ -346,7 +414,7 @@
       : state?.deviceKind === "ds4"
       ? "DualShock 4 标准双马达协议（待实机验证）。支持左右独立测试。"
       : "HD Rumble。可独立测试左右握把，测试会保存当前设置。";
-    $("#fb-curve").textContent = "当前生效：" + (state?.xinputBoost ? "弱震增强" : "标准") +
+    $("#fb-curve").textContent = (model ? "按当前型号保存。相同标识共用此配置。" : "通用设置。") + "当前生效：" + (state?.xinputBoost ? "弱震增强" : "标准") +
       "。仅显示 Xbox 通用名称时可手动开启弱震增强。测试会保存设置。";
     for(const [op, side] of [["motorLeft", "left"], ["motorRight", "right"]]){
       const btn = $(`[data-op="${op}"]`);
@@ -374,6 +442,7 @@
         </section>
         <section>
           <h2>分轨控制</h2>
+          <p>分组静音会影响该组动作，钓鱼三阶段除外。扳机分组只控制自适应扳机。</p>
           <div class="fb-track fb-sub"><span>轨道</span><span>强度</span><span>优先级</span></div>
           ${Object.entries(tracks).map(([id, title]) => `<div class="fb-track">${c("tracks." + id + ".enabled", title)}${c("tracks." + id + ".gain", "", pct)}${c("tracks." + id + ".priority", "", [0, 100])}</div>`).join("")}
         </section>
@@ -386,7 +455,7 @@
           ${c("mode", "驱动模式", driverModes)}
           ${c("autoRecover", "自动故障恢复")}
           ${c("allowFallback", "允许使用备用震动")}
-          ${c("pause", "游戏失焦时暂停")}
+
           ${c("triggers", "自适应扳机")}
           <p id="fb-mode"></p>
           <div class="fb-reset-slot">${action("reset", "恢复默认设置")}</div>
@@ -394,7 +463,7 @@
         <section>
           <h2>游戏音频与步伐检测</h2>
           <div id="fb-device" class="fb-info"></div>
-          ${c("dsp.stepGate", "步伐阈值（0 为宽频）", [0, 500])}
+          ${c("dsp.stepGate", "步伐阈值（0 关闭声音脚步）", [0, 500])}
           <details class="fold-note">
             <summary>展开滤波与动态高级参数</summary>
             <div class="fb-fold-inner">
@@ -403,7 +472,6 @@
               ${c("dsp.gate", "噪声门", [0, .1, .00005])}
               ${c("dsp.threshold", "压缩阈值", [.01, .8, .01])}
               ${c("dsp.boost", "音频增益", [0, 6, .1])}
-              ${c("dsp.background", "背景保留量", [0, 1, .001])}
             </div>
           </details>
         </section>
@@ -412,7 +480,7 @@
   }
 
   function picker(){
-    return `<label>情境素材<select id="fb-picker">${Object.entries(groups).map(([id, g]) => `<optgroup label="${g}">${Object.values(cfg.effects).filter(e => e.group === id).map(e => `<option value="${e.id}" ${e.id === selection ? "selected" : ""}>${e.name}</option>`).join("")}</optgroup>`).join("")}</select></label>`;
+    return `<label>情境素材<select id="fb-picker">${Object.entries(groups).map(([id, g]) => `<optgroup label="${g}">${Object.values(cfg.effects).filter(e => e.id !== "Footstep" && (e.id === "FishingCast" ? "fishing" : e.id === "ToolSwing" ? "collection" : e.group) === id).map(e => `<option value="${e.id}" ${e.id === selection ? "selected" : ""}>${e.name}</option>`).join("")}</optgroup>`).join("")}</select></label>`;
   }
 
   function edit(){
@@ -596,15 +664,31 @@
     const slotText = typeof s.xinputSlot === "number" ? `槽位 ${s.xinputSlot + 1}${s.suspectedVirtual ? "（疑似虚拟手柄）" : ""}` : "非 XInput";
     const presetName = devicePresetLabels[s.activeDevicePreset] || s.activeDevicePreset || "自动";
     const presetSrc = s.devicePresetSource === "manual" ? "手动" : "自动";
-    const tm = s.targetMotors || [0, 0];
-    const wm = s.writtenMotors || [0, 0];
+    const tm = s.targetMotors || [null, null];
+    const wm = s.writtenMotors || [null, null];
+    const fmtMotor = v => (v === null || v === undefined) ? "无遥测" : Math.round(v * 100) + "%";
     const xCode = s.xinputSetCode === 0 ? "0 (已下发)" : (s.xinputSetCode == null ? "尚未写入" : `错误 ${s.xinputSetCode}`);
+    const sourceText = `${s.vibrationSourceLabel || "无（静默）"}${s.triggerAction ? " · 触发 " + (cfg?.effects?.[s.triggerAction]?.name || s.triggerAction) : ""}`;
+    const stopResultText = s.lastStopOk === true ? "成功" : (s.lastStopOk === false ? "失败" : "尚未执行");
+    const stopExtra = `${stopResultText} · 失败 ${s.stopFailures ?? 0} 次${s.stopRetrying ? " · 后台重试中" : ""}${s.pendingStops ? "（待停 " + s.pendingStops + "）" : ""}`;
+    const protectionText = `${s.protectionHits ?? ((s.bgLimits || 0) + (s.voiceLimits || 0))} 次（输出 ${s.bgLimits ?? 0} / 动作 ${s.voiceLimits ?? 0}）`;
+    const input = s.inputDiagnostics || {};
     const items = [
+      ["当前步态", ["静止", "慢走", "走路", "奔跑"][s.gait || 0]],
+      ["震动渲染 / 最近事件", [s.renderer, s.switchInit, s.lastDecision?.reason].filter(Boolean).join(" · ") || "待命"],
+      ["输入预设 / 松开确认", input.frames ? `${devicePresetLabels[input.preset] || input.preset} · ${input.frames} 帧 / 最短保持 ${input.holdMs} ms` : "等待输入"],
+      ["恢复的扳机低值 / 丢帧 / 断开", `${input.recoveredLows ?? 0} / ${input.readGaps ?? 0} / ${input.disconnects ?? 0}`],
+      ["上次左键释放", input.lastLeftUp || "暂无"],
+      ["输出状态", s.paused ? "紧急停止" : s.dspWarning || s.statusLabel || "等待状态"],
       ["手柄型号", s.deviceName || "未连接"],
       ["VID / PID · 槽位", `${vidPid} · ${slotText}`],
-      ["连接协议与输出通道", `${transportLabels[caps.transport] || caps.transport || "未连接"} · ${caps.outputProtocol || s.output || "未就绪"}`],
+      ["连接协议与输出通道", `${transportLabels[caps.transport] || caps.transport || "未连接"} · ${s.outputPathLabel || caps.outputProtocol || s.output || "未就绪"}`],
+      ["驱动模式 / 实际协议", `${driverLabels[s.driverMode] || s.driverMode || cfg?.mode || "—"} / ${driverLabels[s.activeDriver] || s.activeDriver || "—"} · ${s.outputProtocol || caps.outputProtocol || "—"}`],
       ["当前设备预设", `${presetName}（${presetSrc}）`],
-      ["马达目标 / 最近写入", `L ${Math.round(tm[0] * 100)}% / R ${Math.round(tm[1] * 100)}% · 写入 L ${Math.round(wm[0] * 100)}% / R ${Math.round(wm[1] * 100)}%`],
+      ["当前震动来源 / 动作", sourceText],
+      ["马达目标 / 最近写入", `L ${fmtMotor(tm[0])} / R ${fmtMotor(tm[1])} · 写入 L ${fmtMotor(wm[0])} / R ${fmtMotor(wm[1])}${s.writtenMotorsKnown === false || (!s.writtenMotorsKnown && wm.every(v => v == null)) ? "（尚无写入遥测）" : ""}`],
+      ["连续震动与保护", `连续 ${Number(s.continuousVibrationSeconds || 0).toFixed(2)} s · 防持续保护 ${protectionText}`],
+      ["最近停震结果", stopExtra],
       ["XInputSetState 回报", `${xCode}（失败 ${s.writeErrors ?? s.hidErrors ?? 0} 次）`],
       ["自动反馈", s.paused ? "已紧急停止" : (autoOn ? "已开启" : "已关闭")],
       ["游戏进程与前台", `${gameState} · ${s.gameRunning ? (s.foreground ? "位于前台" : "非前台") : "—"}`],
@@ -616,15 +700,73 @@
     grid.innerHTML = items.map(([k, v]) => `<div class="fb-kv"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("");
     const capHint = $("#fb-cap-hint");
     if(capHint){
-      const hintText = caps.hint || (s.usingFallback && s.fallbackReason ? `备用震动说明：${s.fallbackReason}` : "");
+      const hintText = s.dspWarning || caps.hint || (s.usingFallback && s.fallbackReason ? `备用震动说明：${s.fallbackReason}` : "");
       capHint.hidden = !hintText;
       capHint.textContent = hintText;
     }
   }
 
+  async function visionPreview(file){
+    const canvas = $("#fb-vision-preview");
+    if(!canvas || !file) return;
+    const pic = await createImageBitmap(file);
+    canvas.width = Math.min(1280, pic.width);
+    canvas.height = Math.round(canvas.width * pic.height / pic.width);
+    canvas.hidden = false;
+    const context = canvas.getContext("2d");
+    const point = ev => {
+      const box = canvas.getBoundingClientRect();
+      return [Math.max(0,Math.min(1,(ev.clientX-box.left)/box.width)),
+              Math.max(0,Math.min(1,(ev.clientY-box.top)/box.height))];
+    };
+    let start;
+    const paint = () => context.drawImage(pic, 0, 0, canvas.width, canvas.height);
+    paint();
+    canvas.region = null;
+    canvas.onpointerdown = ev => {
+      canvas.setPointerCapture(ev.pointerId);
+      start = point(ev);
+      canvas.region = null;
+      paint();
+    };
+    canvas.onpointermove = ev => {
+      if(!start) return;
+      const [x,y] = point(ev);
+      const a = Math.min(start[0],x), b = Math.min(start[1],y);
+      const w = Math.abs(start[0]-x), h = Math.abs(start[1]-y);
+      paint();
+      context.lineWidth = 2;
+      context.strokeStyle = "#00ffe1";
+      context.strokeRect(a*canvas.width,b*canvas.height,w*canvas.width,h*canvas.height);
+      canvas.region = [a,b,a+w,b+h];
+    };
+    canvas.onpointerup = ev => { canvas.onpointermove(ev); start = null; };
+    canvas.onpointercancel = () => { start = canvas.region = null; paint(); };
+    canvas.descriptor = () => {
+      if(!canvas.region) throw Error("请先框选图标");
+      const [x,y,r,b] = canvas.region;
+      const small = document.createElement("canvas");
+      small.width = 24; small.height = 16;
+      const g = small.getContext("2d");
+      g.imageSmoothingQuality = "high";
+      g.drawImage(pic,x*pic.width,y*pic.height,(r-x)*pic.width,(b-y)*pic.height,0,0,24,16);
+      const pixels = g.getImageData(0,0,24,16).data, values = [];
+      for(let i=0;i<pixels.length;i+=4){
+        values.push(Math.round(.299*pixels[i]+.587*pixels[i+1]+.114*pixels[i+2]));
+      }
+      return {values, rect:canvas.region};
+    };
+  }
+
   function live(){
     const s = state;
     if(!s) return;
+    const info = $("#fb-vision-info");
+    if(info && s.fishingVision){
+      const v = s.fishingVision;
+      const names = v.stages.map(k => ({cast:"抛竿", wait:"咬钩", reel:"收线"})[k]);
+      info.textContent = [v.status, names.join("、"), v.active ? v.fps+" FPS · 匹配 "+Math.round(v.confidence*100)+"%" : ""].filter(Boolean).join(" · ");
+    }
     const devLabel = s.deviceName || "手柄";
     const supportsHd = s.supportsHd === true;
     const supportsTriggers = s.supportsTriggers !== false;
@@ -648,7 +790,12 @@
     const emg = $("#fb-emergency");
     emg.textContent = s.paused ? "恢复反馈" : "停止全部";
     emg.classList.toggle("is-paused", !!s.paused);
-    const capsKey = `${s.deviceKind}:${!!s.usb}:${supportsHd}:${supportsTriggers}:${s.xinputBoost}`;
+    const presetControl = $("#fb-device-preset");
+    if(presetControl && document.activeElement !== presetControl && !busy){
+      presetControl.dataset.session = s.deviceSession || "";
+      presetControl.value = selectedPresetValue();
+    }
+    const capsKey = `${s.deviceKey}:${s.deviceKind}:${!!s.usb}:${supportsHd}:${supportsTriggers}:${s.xinputBoost}`;
     if(page === 4){
       renderLiveGrid(s);
       if(capsKey !== lastCaps){
@@ -673,12 +820,16 @@
       }
       draw("fb-live", s.left || [], s.right || [], false, true);
     }
+    for(const el of all('[data-bind="triggers"], [data-bind$=".trigger"]')){
+      if(page !== 4) el.disabled = !!(s.usb && !supportsTriggers);
+    }
     if(page === 2){
       const noTrig = !!(s.usb && !supportsTriggers);
       for(const op of ["l2", "r2"]){
         const btn = $(`[data-op="${op}"]`);
         if(btn) btn.disabled = noTrig;
       }
+      for(const el of all("input,select")) el.disabled = noTrig;
       const trigNote = $("#fb-trig-note");
       if(trigNote){
         trigNote.textContent = noTrig
@@ -695,12 +846,14 @@
         "系统采音能力  " + (s.osAudio?.osName || "未知") + " · " + (s.osAudio?.processLoopbackSupported ? "支持进程回环" : "不支持进程回环"),
         "驱动状态  " + (s.statusLabel || "—") + " · 生效驱动 " + (driverLabels[s.activeDriver] || s.activeDriver || "—") + (s.usingFallback ? "（备用）" : ""),
         "PetitPlanet PID  " + (s.pid || "未识别") + "   " + (s.foreground ? "前台" : "非前台"),
-        "钓鱼  " + ({cast:"核对抛竿声", wait:"等待上钩", hooked:"已检测到上钩声", reel:"核对收线声", pull:"收线中"}[s.fishing] || "待检测"),
+        "钓鱼  " + ({cast:"核对抛竿声", wait:"等待上钩", hooked:"已检测到上钩声", reel:"核对收线声", pull:"收线中"}[s.fishing] || "待检测") +
+          " · 证据 " + ({none:"无", candidate:"疑似钓鱼（工具操作）", confirmed:"已确认"}[s.fishingEvidence] || "无") +
+          (s.fishingCastSource ? " · 抛竿来源 " + s.fishingCastSource : ""),
         "跳跃  " + ({wait_takeoff:"核对起跳声", airborne:"空中等待落地"}[s.vault] || "待检测"),
         "节奏估计  " + (["待检测", "慢走", "正常", "奔跑"][s.gait || 0]) + "    间隔  " + (s.period || "—") + " ms    冲击数  " + (s.impulses || 0),
         s.format, "当前素材  " + (s.voices?.join(" / ") || "无") + "    去重拦截  " + (s.dedupDropped ?? 0),
         "事件队列  " + s.queue + "/16    丢弃  " + s.dropped + "    动作过期  " + (s.expiredFrames ?? 0) + "    HID 错误  " + s.hidErrors,
-        "映射延迟峰值  " + (s.maxInputLagMs ?? 0) + " ms    卡顿保持  " + (s.stalls ?? 0) + "    背景限流  " + (s.bgLimits ?? 0) + "    动作限流  " + (s.voiceLimits ?? 0),
+        "映射延迟峰值  " + (s.maxInputLagMs ?? 0) + " ms    卡顿保持  " + (s.stalls ?? 0) + "    输出限流  " + (s.bgLimits ?? 0) + "    动作限流  " + (s.voiceLimits ?? 0),
         "采集缓存帧  " + (a[0] ?? "—") + " / " + ringFrames + "    追帧  " + (s.captureCatchups ?? 0) + "    欠载  " + (a[1] ?? "—") + "    溢出  " + (a[2] ?? "—"),
         "渲染见空  " + (a[4] ?? "—") + "    写满  " + (s.full ?? "—"),
         "RMS  " + (s.rms?.toFixed(5) ?? "—") + "    单块软件处理  " + (s.processingMs ?? "—") + " ms",
@@ -719,22 +872,49 @@
     }
   }
 
-  async function fetchState(full = false){
+  let readSeq = 0, fullSeq = 0, revision = 0;
+  async function fetchState(full = false, syncFields = null){
+    const seq = ++readSeq;
+    const fullId = full ? ++fullSeq : 0;
     const response = await fetch("/api/feedback" + (full ? "" : "/state"), {cache: "no-store"});
     const s = await response.json();
-    if(s.error) throw Error(s.error);
-    state = s;
-    if(full){ cfg = s.config; samples = s.samples; dirty = false; render(); }
-    else live();
+    if(full ? fullId !== fullSeq : seq !== readSeq) return;
+    if(response.ok === false || s.error) throw Error(s.error || "读取震动设置失败");
+    if(seq === readSeq || !state){
+      state = s;
+      try{
+        localStorage.setItem("petitpad_feedback_paused", s.paused ? "1" : "0");
+      }catch(_){}
+      window.__petitpadFeedbackPaused = !!s.paused;
+    }
+    if(full){
+      samples = s.samples;
+      if(Array.isArray(syncFields) && dirty && cfg){
+        for(const field of syncFields){
+          if(Object.prototype.hasOwnProperty.call(s.config, field)){
+            cfg[field] = s.config[field];
+          }
+        }
+      } else if(!dirty || !cfg){
+        cfg = s.config;
+        dirty = false;
+      }
+      render();
+    } else {
+      live();
+    }
   }
 
   function close(restoreFocus = true){
+    stopCalibration(true);
     panel.hidden = true;
     shell.classList.remove("feedback-open");
     button.classList.remove("active");
     clearTimeout(timer);
     if(restoreFocus) button.focus();
   }
+
+  window.addEventListener("pagehide", () => { stopCalibration(true); });
 
   async function poll(){
     if(panel.hidden) return;
@@ -797,7 +977,13 @@
   panel.addEventListener("input", ({target: el}) => {
     if(!el.dataset.bind) return;
     const parts = el.dataset.bind.split("."), k = parts.pop();
-    const obj = parts.reduce((a, b) => a[b], cfg);
+    let obj = parts.reduce((a, b) => a[b], cfg);
+    const model = xProfileKey();
+    if(model && xFields.includes(k)){
+      const current = effectiveXProfile(model);
+      cfg.xinputProfiles[model] ??= Object.fromEntries(xFields.map(name=>[name,current[name]]));
+      obj = cfg.xinputProfiles[model];
+    }
     if(el.type === "checkbox"){
       obj[k] = el.checked;
     } else if(el.tagName === "SELECT"){
@@ -811,20 +997,30 @@
       cfg.betop.preset = "custom";
     }
     if(page === 4) syncControls();
-    dirty = true;
+    revision++; dirty = true;
     note("修改尚未保存");
     live();
   });
 
   panel.addEventListener("change", async ({target: el}) => {
+    if(el.id === "fb-vision-file"){
+      try{ await visionPreview(el.files[0]); }catch(e){ note("无法加载截图", true); }
+      return;
+    }
     if(el.id === "fb-device-preset"){
+      if(busy){ render(); return; }
+      busy = true;
       try{
-        await api("set_device_preset", {preset: el.value, deviceKey: state?.deviceKey || ""});
-        await fetchState(true);
-        note("设备预设已保存：" + (devicePresetLabels[el.value] || el.value));
+        const deviceKey = state?.usb ? (state?.deviceKey || "") : "";
+        const deviceSession = el.dataset.session ?? state?.deviceSession ?? "";
+        if(deviceSession !== (state?.deviceSession || "")) throw Error("当前手柄已切换，请重新选择预设");
+        const result = await api("set_device_preset", {preset: el.value, deviceKey, deviceSession});
+        await fetchState(true, ["devicePreset", "devicePresets", "inputProfiles"]);
+        note((result.deviceKey?.startsWith("session:") ? "无稳定标识，仅本次连接生效 · " : "设备预设已保存 · ") + (devicePresetLabels[el.value] || el.value) + (dirty ? "（其余修改尚未保存）" : ""));
       } catch(e){
+        render();
         note(e.message, true);
-      }
+      } finally { busy = false; }
       return;
     }
     if(el.id === "fb-picker"){ selection = el.value; render(); }
@@ -840,7 +1036,7 @@
         });
         const result = await api("import", {data});
         Object.assign(cfg.effects[selection], {wave: "wav", wav: result.wav});
-        dirty = true;
+        revision++; dirty = true;
         render();
         note("WAV 已导入，保存后可试听");
       } catch(e){
@@ -853,7 +1049,19 @@
   async function save(){
     if(!dirty) return;
     cfg.firstRunNotice = false;
-    await api("save", {config: cfg});
+    const saving = revision;
+    ++fullSeq;
+    ++readSeq;
+    const snapshot = JSON.parse(JSON.stringify(cfg));
+    // The dedicated preset command owns per-session choices. A stale draft
+    // must never write an earlier device's profile back into the store.
+    delete snapshot.inputProfiles;
+    if(state?.deviceSession){
+      delete snapshot.devicePresets;
+      delete snapshot.devicePreset;
+    }
+    await api("save", {config: snapshot});
+    if(saving !== revision) throw Error("保存期间有新的修改，请再次保存");
     dirty = false;
     render();
   }
@@ -864,21 +1072,20 @@
     const {op, remove, page: target, betopPreset, betopPreview, calSide, calStep} = el.dataset;
     if(op === "close"){ close(true); return; }
     if(calSide){
+      stopCalibration(true);
       calState.side = calSide;
       render();
       return;
     }
     if(op === "calStop"){
-      calState.running = false;
-      calState.token += 1;
+      stopCalibration(false);
       try{ await api("calibrate", {stop: true}); } catch(_){}
       render();
       note("已停止马达起振校准");
       return;
     }
     if(el.id === "fb-emergency"){
-      calState.running = false;
-      calState.token += 1;
+      stopCalibration(false);
       try{
         await api(state?.paused ? "resume" : "stop");
         await fetchState();
@@ -889,17 +1096,33 @@
       return;
     }
     if(!cfg || busy) return;
+    if(op === "visionClear" || op === "visionSave"){
+      try{
+        const preview = $("#fb-vision-preview");
+        const clear = op === "visionClear";
+        if(!clear && !preview?.descriptor) throw Error("请选择截图并框选图标");
+        await api("vision_icon", {phase:$("#fb-vision-phase").value, clear,
+          ...(clear ? {} : preview.descriptor())});
+        await fetchState();
+        note(clear ? "已清除本阶段图标" : "已保存图标，请保存辅助开关");
+      }catch(e){ note(e.message, true); }
+      return;
+    }
     if(target !== undefined || el.dataset.edit){
+      const nextPage = el.dataset.edit ? 1 : Number(target);
+      if(nextPage !== page) stopCalibration(true);
       if(el.dataset.edit) selection = el.dataset.edit;
-      page = el.dataset.edit ? 1 : Number(target);
+      page = nextPage;
       panel.scrollTop = 0;
       render();
       return;
     }
     if(calStep !== undefined){
+      if(!cfg?.gain || !cfg.outputs?.[calState.side]?.enabled || !cfg.outputs?.[calState.side]?.gain){
+        note("请先开启全局强度和对应马达强度（均需大于 0%）", true); return;
+      }
       const level = Number(calStep);
-      calState.running = false;
-      calState.token += 1;
+      stopCalibration(false);
       calState.lastLevel = level;
       try{
         await api("calibrate", {side: calState.side, level, duration: 0.30});
@@ -912,11 +1135,15 @@
       return;
     }
     if(op === "calSweep"){
+      if(!cfg?.gain || !cfg.outputs?.[calState.side]?.enabled || !cfg.outputs?.[calState.side]?.gain){
+        note("请先开启全局强度和对应马达强度（均需大于 0%）", true); return;
+      }
+      stopCalibration(false);
       const token = ++calState.token;
       calState.running = true;
       (async () => {
         for(let i = 0; i < calLevels.length; i++){
-          if(token !== calState.token || !calState.running) return;
+          if(token !== calState.token || !calState.running || panel.hidden) return;
           const level = calLevels[i];
           calState.index = i;
           calState.lastLevel = level;
@@ -925,13 +1152,21 @@
           try{
             await api("calibrate", {side: calState.side, level, duration: 0.30});
           } catch(e){
-            calState.running = false;
+            if(token === calState.token) calState.running = false;
             note(e.message, true);
             return;
           }
-          await new Promise(r => setTimeout(r, 750));
+          if(token !== calState.token || !calState.running || panel.hidden) return;
+          await new Promise(resolve => {
+            calWake = resolve;
+            calTimer = setTimeout(() => {
+              calTimer = null;
+              calWake = null;
+              resolve();
+            }, 750);
+          });
         }
-        if(token === calState.token){
+        if(token === calState.token && !panel.hidden){
           calState.running = false;
           const st = $("#fb-cal-status");
           if(st) st.textContent = "逐级测试已完成（5%–40%）。可点选具体档位复测并保存。";
@@ -943,40 +1178,36 @@
     try{
       if(betopPreset){
         await api("betop_quick_preset", {preset: betopPreset});
-        await fetchState(true);
-        note("已应用北通鲲鹏 50 预设：" + (betopQuickLabels[betopPreset] || betopPreset));
+        await fetchState(true, ["betop"]);
+        note("已应用北通鲲鹏 50 预设：" + (betopQuickLabels[betopPreset] || betopPreset) + (dirty ? "（其余修改尚未保存）" : ""));
       } else if(betopPreview){
         await save();
         await api("betop_preview", {action: betopPreview});
         const label = betopPreviews.find(([k]) => k === betopPreview)?.[1] || betopPreview;
         note("正在试听：" + label);
       } else if(op === "calConfirm"){
-        calState.running = false;
-        calState.token += 1;
+        stopCalibration(true);
         const field = calState.side === "left" ? "minStartLeft" : "minStartRight";
         cfg.betop[field] = calState.lastLevel;
         cfg.betop.preset = "custom";
         await api("save", {config: {betop: cfg.betop}});
-        dirty = false;
-        await fetchState(true);
-        note(`已将${calState.side === "left" ? "左" : "右"}马达起振参考值保存为 ${Math.round(calState.lastLevel * 100)}%`);
+        await fetchState(true, ["betop"]);
+        note(`已将${calState.side === "left" ? "左" : "右"}马达起振参考值保存为 ${Math.round(calState.lastLevel * 100)}%` + (dirty ? "（其余修改尚未保存）" : ""));
       } else if(remove){
         if(!confirm("删除这个样本和录音？")) return;
         await api("remove", {key: remove});
-        await fetchState(true);
+        await fetchState(true, []);
         note("已删除样本");
       } else if(op === "dismissGuide"){
         cfg.firstRunNotice = false;
-        await api("save", {config: cfg});
-        dirty = false;
-        render();
+        revision++; dirty = true;
+        await save();
         note("已保存设置，进入游戏即可体验震动");
       } else if(op === "quickDisable"){
         cfg.enabled = false;
         cfg.firstRunNotice = false;
-        await api("save", {config: cfg});
-        dirty = false;
-        render();
+        revision++; dirty = true;
+        await save();
         note("已关闭自动游戏震动，可随时重新开启");
       } else if(op === "diagnose"){
         diagResult = await api("diagnose");
@@ -988,9 +1219,13 @@
         note("已复制诊断报告（不含录音、路径与设备序列号等隐私信息）");
       } else if(op === "reset"){
         if(!confirm("恢复触觉设置？旧配置将自动备份，已采集样本和原有键位将保留。")) return;
-        await api("reset");
+        stopCalibration(true);
+        const beforeReset = revision;
+        const res = await api("reset");
+        dirty = revision !== beforeReset;
         await fetchState(true);
-        note("已备份并恢复默认设置");
+        if(dirty) throw Error("恢复期间有新的修改，请检查后再保存");
+        note(res.backupFile ? `已备份旧配置（${res.backupFile}）并恢复默认设置` : "已备份并恢复默认设置");
       } else if(op === "save"){
         await save();
         note("设置已保存");
@@ -998,6 +1233,7 @@
         note("已导出到 " + (await api("export")).path);
       } else if(op === "positive" || op === "negative"){
         await save();
+        if(["ToolSwing", "FishingCast"].includes(selection)) throw Error("此动作由按键或抛竿序列确认，不能单独标注");
         await api("label", {event: selection, positive: op === "positive"});
         await fetchState(true);
         note("已保存样本");

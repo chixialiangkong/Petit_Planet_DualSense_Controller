@@ -95,6 +95,21 @@ class Profile:
         }
 
 
+CONNECTION_MODE_LABELS: dict[str, str] = {
+    "usb_wired": "USB 有线",
+    "2.4g_receiver": "2.4G 无线接收器",
+    "bluetooth": "蓝牙",
+    "bluetooth_classic": "蓝牙 (Classic)",
+    "bluetooth_ble": "蓝牙 (BLE)",
+    "vendor_hid": "厂商 HID 回退",
+    "unconfirmed": "连接方式待确认",
+}
+
+
+def connection_mode_label(mode: str) -> str:
+    return CONNECTION_MODE_LABELS.get(str(mode or "").strip().lower(), "连接方式待确认")
+
+
 @dataclass
 class Device:
     """一个被识别到的手柄。"""
@@ -134,6 +149,29 @@ class Device:
     hid_unsupported: str = ""
     hid_handshake: str = ""
     hid_usage: str = ""
+    session_key: str = ""  # opaque identity for pads with no path or serial
+    # XInput expired 后保留的只读身份证据：槽位号不是实体身份，不能因为一次
+    # 扫描缺口就清空，否则同一只手柄会以通用身份重新出现并串用配置。
+    identity_stale: bool = False
+    # 统一三模连接与会话元数据（主界面、设备列表、震动、诊断、自动重连共用同一份结论）
+    connection_mode: str = "unconfirmed"
+    connection_confidence: str = "low"
+    physical_device_id: str = ""
+    instance_id: str = ""
+    container_id: str = ""
+    session_generation: int = 0
+    input_backend: str = ""
+    output_backend: str = ""
+    fault_reason: str = ""
+    last_valid_sample_at: float = 0.0
+    last_successful_read_at: float = 0.0
+    last_input_change_at: float = 0.0
+    last_output_result: str = ""
+    product_name: str = ""
+
+    @property
+    def connection_label(self) -> str:
+        return connection_mode_label(self.connection_mode)
 
     @property
     def device_id(self) -> str:
@@ -178,6 +216,19 @@ class Device:
             "hid_unsupported": self.hid_unsupported,
             "hid_handshake": self.hid_handshake,
             "hid_usage": self.hid_usage,
+            "connection": self.connection_mode,
+            "connection_mode": self.connection_mode,
+            "connection_label": self.connection_label,
+            "connection_confidence": self.connection_confidence,
+            "physical_device_id": self.physical_device_id,
+            "input_backend": self.input_backend or self.transport,
+            "output_backend": self.output_backend,
+            "session_generation": self.session_generation,
+            "fault_reason": self.fault_reason,
+            "last_valid_sample_at": round(self.last_valid_sample_at, 3) if self.last_valid_sample_at else 0.0,
+            "last_successful_read_at": round(self.last_successful_read_at, 3) if self.last_successful_read_at else 0.0,
+            "last_input_change_at": round(self.last_input_change_at, 3) if self.last_input_change_at else 0.0,
+            "last_output_result": self.last_output_result,
         }
 
 
@@ -207,6 +258,10 @@ class Reading:
     activity: int = 0
     report_mode: str = ""
 
+    winmm_axes: dict | None = None
+    packet_number: int | None = None
+    stale_motion: bool = False
+
     def down(self, button: Button) -> bool:
         return button in self.pressed
 
@@ -216,6 +271,7 @@ class Reading:
             "name": self.name,
             "kind": self.kind.value,
             "pressed": sorted(button.value for button in self.pressed),
+            **({"winmm_axes": self.winmm_axes} if self.winmm_axes else {}),
             "left_stick": [round(self.left_x, 3), round(self.left_y, 3)],
             "right_stick": [round(self.right_x, 3), round(self.right_y, 3)],
             "triggers": [round(self.left_trigger, 3), round(self.right_trigger, 3)],

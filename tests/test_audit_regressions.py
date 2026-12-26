@@ -376,6 +376,7 @@ class AuditRegressionTests(unittest.TestCase):
         reader2.handshake_results = {"80-02": True, "80-04": True, "03-30": True, "48-01": False}
         self.assertFalse(reader2.switch_feedback_ready)
         reader2.handshake_results["48-01"] = True
+        reader2._handle_frame(b"\x30" + bytes(63))  # 必须收到当前连接的输入报告
         self.assertTrue(reader2.switch_feedback_ready)
 
     # ---- Issue 8: Missing effect JSON does not crash FeedbackService or trigger emergency stop ----

@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 from .betop_kunpeng50 import BETOP_KUNPENG50_PIDS, BETOP_VID, is_betop_kunpeng50
+from .betop_kunpeng20 import is_betop_kunpeng20, kunpeng20_display_name
 from .model import Button, Glyph, Kind, Profile
+from .mobapad_chitu import chitu_display_name, is_mobapad_chitu
 
 FACE = "circle"
 PILL = "pill"
@@ -322,13 +324,21 @@ def classify_detail(vid: int, pid: int, product_name: str = "") -> tuple[Kind, s
     if (vid, pid) == (0x37D7, 0x2501):
         return Kind.XBOX, "飞智 八爪鱼 5 (Flydigi Apex 5)", "飞智 Flydigi", True
     if vid == NINTENDO_VID and pid in (0x2009, 0x2069):
+        if is_mobapad_chitu(name):
+            return Kind.SWITCH, chitu_display_name(name), "魔派 Mobapad", True
         return Kind.SWITCH, NINTENDO_NAMES[pid], "Nintendo", False
     model = _XUSB_NAMES.get((vid, pid))
     if model:
         return Kind.XBOX, model, DOMESTIC_AND_THIRD_PARTY_VIDS[vid][0], True
+    # 赤兔只按产品名识别；通用 Xbox 360 / XInput 名称不会被误判。
+    if is_mobapad_chitu(name, vid, pid):
+        return Kind.XBOX, chitu_display_name(name), "魔派 Mobapad", True
     if is_betop_kunpeng50(vid, pid, name):
         display = BETOP_KUNPENG50_PIDS.get(pid) if vid == BETOP_VID else None
         return Kind.XBOX, display or (name if "鲲鹏" in name else f"北通鲲鹏 50 ({name})"), "北通 BETOP", True
+    if is_betop_kunpeng20(vid, pid, name):
+        # 独立识别鲲鹏 20：VID 与鲲鹏 50 相同但 PID/硬件不同，绝不复用鲲鹏 50 身份或调校预设。
+        return Kind.XBOX, kunpeng20_display_name(vid, pid, name), "北通 BETOP", True
     vendor = rumble_model_vendor(name)
     if vendor:
         return Kind.XBOX, name, vendor, True

@@ -35,7 +35,8 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual(p[:5], bytes([2, 15, 0, 26, 51]))
         self.assertEqual((p[11], p[22]), (38, 33))
         self.assertEqual(Output(.2, .1, block, vib, True).encode()[1:5], bytes([12, 0, 0, 0]))
-        self.assertEqual(RESET.encode()[1], 12)
+        # 传统马达停震：flags=0x0c(扳机块有效) | 0x03(马达更新有效，Linux hid-playstation 约定)
+        self.assertEqual(RESET.encode()[1], 15)
         with self.assertRaises(ValueError):
             Output(float("nan")).encode()
 

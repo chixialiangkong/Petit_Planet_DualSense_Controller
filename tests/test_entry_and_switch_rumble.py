@@ -99,6 +99,7 @@ class NintendoTests(unittest.TestCase):
         reader = make_reader(0x2009, bluetooth=True)
         reader._write_raw.side_effect = lambda handle, packet: len(packet) == 49
         reader._init_device(42)
+        reader._handle_frame(b"\x30" + bytes(63))  # 真实输入报告是启震前提
         self.assertTrue(reader.switch_feedback_ready)
         self.assertNotIn("80-02", reader.handshake_results)
         reader._write_raw.reset_mock()
@@ -157,6 +158,11 @@ class NintendoTests(unittest.TestCase):
             if pid == 0x2069:
                 reader.handshake_results["winusb"] = True
                 reader._handle_frame(b"\x09" + bytes(63))
+            else:
+                self.assertFalse(reader.switch_feedback_ready)
+                reader._init_device(42)
+                reader._handle_frame(b"\x30" + bytes(63))
+                reader._write_raw.reset_mock()
             writer = Writer()
             writer.thread.start()
             try:

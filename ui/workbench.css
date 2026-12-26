@@ -936,3 +936,8 @@ input[type="range"]:active::-webkit-slider-thumb{transform:scale(0.95);backgroun
   .rail-btn:hover .ico-telemetry .ico-pulse{animation:none}
   .rail-tip{clip-path:none !important;transform:translate3d(0,-50%,0) scale(1)}
 }
+
+#winmmPanel[hidden]{display:none}
+#winmmLayout{font:inherit;color:inherit;background:var(--paper,white);padding:4px 8px;border:1px solid currentColor;border-radius:8px}
+#winmmRaw{white-space:pre-wrap;font-size:12px;line-height:1.7}
+#winmmPanel .wheel-btns{flex-wrap:wrap}

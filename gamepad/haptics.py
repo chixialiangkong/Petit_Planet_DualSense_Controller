@@ -1,8 +1,11 @@
 """DualSense 原生触觉反馈：手柄震动 + 自适应扳机震动（USB / 蓝牙 output report 构造）。
 
-协议依据（社区逆向的权威实现交叉核对）：
+协议依据（Linux hid-playstation.c / SDL_hidapi_ps5.c 交叉核对）：
   - USB output report ID 0x02，47 字节 payload：
-      [1]     flags_1：0x01 允许马达仿真、0x02 用马达代替 HD 触觉、0x04 右扳机 FFB、0x08 左扳机 FFB
+      [1]     flags_1：0x01 COMPATIBLE_VIBRATION（允许马达仿真）、
+              0x02 HAPTICS_SELECT（选择传统马达/关闭音频触觉）、0x04 右扳机 FFB、0x08 左扳机 FFB
+              注意：Linux 驱动停止传统马达时同样置位 0x01|0x02 并写入零马达值；
+              仅把 flags 清零会切回音频触觉模式，不等价于显式马达归零。
       [2]     flags_2：0x10 允许玩家指示灯、0x40 允许马达功率
       [3]     高频/右马达，[4] 低频/左马达（0-255）
       [11..21] 右扳机：mode + 10 参数
@@ -13,9 +16,10 @@
       [+3..6] 每区域 3bit 强度，打包进 4 字节（小端）
       [+9]   频率（1-255，近似 Hz）= parameters[8]
   - 扳机关闭 mode = 0x05（disengage）
-  - 蓝牙 output report ID 0x31：1 字节 report id + 1 字节序号/标志 + 1 字节 tag(0x10)
-    + 47 字节 payload + 24 字节 reserved + 4 字节 CRC32；CRC 以 0xA2 为种子，
-    覆盖除最后 4 字节外的全部字节。
+  - 蓝牙 output report ID 0x31：1 字节 report id + 1 字节序号/标志（高 4 位序号、
+    低 4 位 tag=0；Linux hid-playstation / dualsensectl 约定，SDL 固定写 0x00）
+    + 1 字节 tag(0x10) + 47 字节 payload + 24 字节 reserved + 4 字节 CRC32；
+    CRC 以 0xA2 为种子，覆盖除最后 4 字节外的全部字节（小端写入）。
 
 本模块只负责构造字节，不做任何设备 I/O，便于纯单元测试。
 """
@@ -177,7 +181,8 @@ def build_bt_report(usb_payload: bytes, sequence: int = 0) -> bytes:
         raise ValueError(f"bt payload must be {REPORT_LEN - 1} bytes")
     body = bytearray()
     body.append(OUTPUT_BT_REPORT_ID)
-    body.append((sequence & 0x0F) | 0x80)  # seq + HID 位
+    # Linux hid-playstation / dualsensectl: 高 4 位为递增序号，低 4 位 tag=0。
+    body.append((sequence & 0x0F) << 4)
     body.append(OUTPUT_BT_TAG)
     body.extend(usb_payload)
     body.extend(bytes(24))  # reserved

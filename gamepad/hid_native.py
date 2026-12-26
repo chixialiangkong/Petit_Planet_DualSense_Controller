@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from ctypes import wintypes
+from dataclasses import replace
 
 from . import switch2
 from .model import Button, Kind, Reading
@@ -43,6 +44,13 @@ HID_INPUT_STALE_SECONDS = 0.75
 # 需更宽的有效期并在收到 0x3F 时自动补发 0x30 完整流模式切换。
 HID_BT_SIMPLE_SWITCH_STALE_SECONDS = 5.0
 READ_WAIT_MS = 350
+
+# 持续收到「无法解析的报告」时的失效判据。设备在线但一直发未知 report id，
+# 不能再只更新 _last_packet_at 而不触发恢复：否则 read() 会一直返回过期中立帧，
+# input_stalled() 又因为「还有包」永不重建 reader，形成在线假死（长时失效 P1-1）。
+UNSUPPORTED_STREAK_MIN = 3
+SWITCH_NACK_COOLDOWN = 1.0
+SWITCH_NACK_MAX_RETRIES = 3
 
 
 class OVERLAPPED(ctypes.Structure):
@@ -183,7 +191,8 @@ def encode_switch_hd_rumble(amplitude: float, *, high_freq: float = 320.0, low_f
     elif amp > 0.12:
         enc_amp = int(round(math.log2(amp * 17.0) * 16.0))
     else:
-        enc_amp = int(round((amp / 0.12) * 16.0))
+        # The quiet end of the HD amplitude ladder is logarithmic, too.
+        enc_amp = min(16, max(1, round(1 + 4 * math.log2(amp / .01))))
     enc_amp = max(0, min(0x64, enc_amp))
     hf_amp = min(0xC8, enc_amp * 2)
     lf_amp = (enc_amp // 2) + 0x40
@@ -687,11 +696,24 @@ class NativeHidReader:
         self._stop = threading.Event()
         self._handle = None
         self._thread: threading.Thread | None = None
+        self._keepalive_thread: threading.Thread | None = None
         self._pkt_counter = 0
         # 数据帧诊断：句柄打开成功只说明设备在线，能否读到可解析的报文是另一回事。
         self.frames_received = 0
         self.last_report_id = 0
         self.unsupported_reports: dict[int, int] = {}
+        # 连续未解析帧的起点与计数：收到任意合法帧即清零。持续超过
+        # HID_INPUT_STALE_SECONDS 时同时触发协议恢复与 reader 重建。
+        self._unsupported_since = 0.0
+        self._corrupt_change_at = None
+        self._unsupported_count = 0
+        # NS Pro 迟到 NACK 的有界重试状态：单次 NACK 不再永久关闭震动。
+        self._switch_nacks: dict[str, dict[str, float | int]] = {}
+        self._switch_nack_exhausted: set[str] = set()
+        self._switch_nack_recovered: set[str] = set()
+        # NACK 后的短冷却：同一批次不再补发非零包，冷却结束才允许重试。
+        self._last_switch_nack_at = 0.0
+        self._last_switch_nack_generation = None
         # 只读诊断：区分「设备完全不发数据」与「发了但格式不认识」。
         # read_attempts=ReadFile 调用数；read_timeouts=120ms 超时或 0 字节；
         # handshake_results=Switch 握手三条命令的写入结果（None=未发送）。
@@ -699,7 +721,11 @@ class NativeHidReader:
         self.read_timeouts = 0
         self.handshake_results: dict[str, bool] = {}
         # 最后一帧有效输入的时间戳（单调时钟）。read() 据此判断状态是否过期。
+        self._last_change_at = 0.0
         self._last_valid_at = 0.0
+        self._opened_at = 0.0
+        self._read_heartbeat = 0.0
+        self._last_packet_at = 0.0
         # DualSense 报告模式跟踪。蓝牙 input_len=78B、USB=64B；一旦见过 0x31
         # 完整报告，后续 0x01 就一定是「回落」到简化报告，不会再是 USB 布局。
         self.input_len = int(input_len or 0)
@@ -708,7 +734,21 @@ class NativeHidReader:
         self._writable = True
         self._last_switch_rumble: bytes | None = None
         self._last_switch_rumble_at = 0.0
+        self._switch_attempt_at = -1.
+        self.output_attempts = 0
+        self.output_min_gap_ms = None
+        self._output_times = ()
         self._switch_report_len = 0
+        self._switch_nonzero_generation = None
+        self._last_nonzero_attempt_generation = None
+        self._last_nonzero_success_generation = None
+        self.nonzero_write_uncertain = False
+        self.last_stop_success_generation = None
+        self.hardware_may_be_active = False
+        self._switch_nonzero_at = 0.0
+        self.switch_stop_attempts = 0
+        self.switch_stop_successes = 0
+        self.switch_last_stop_error = ""
         self.connection_generation = 0
         self._bt_seq = 0
         self._last_ds4_rumble: tuple[int, int] | None = None
@@ -719,6 +759,7 @@ class NativeHidReader:
         self._seen_bt_full = False
         self._last_recovery_at = 0.0
         self._last_keepalive_at = 0.0
+        self._last_feedback_write_at = 0.0
         # Windows 11 经典蓝牙 HID (hidbth.sys) 路径格式为 {00001124-0000-1000-8000-00805f9b34fb}，
         # BLE HOGP (bthleenum.sys) 路径格式为 {00001812-0000-1000-8000-00805f9b34fb}，均不含 "bth" 字样！
         self._bluetooth_path = any(
@@ -798,9 +839,25 @@ class NativeHidReader:
             self._handle = handle
             self._closing = False
         self._stop.clear()
+        self._opened_at = time.monotonic()
         self._last_switch_rumble = None
+        self._switch_attempt_at = -1.
+        self._last_switch_rumble_at = 0.
+        self._output_times = ()
+        self.output_attempts = 0
+        self.output_min_gap_ms = None
         self._last_ds4_rumble = None
         self._switch_report_len = 0
+        self._switch_nonzero_generation = None
+        self._last_nonzero_attempt_generation = None
+        self._last_nonzero_success_generation = None
+        self.nonzero_write_uncertain = False
+        self.last_stop_success_generation = None
+        self.hardware_may_be_active = False
+        self._switch_nonzero_at = 0.0
+        self.switch_stop_attempts = 0
+        self.switch_stop_successes = 0
+        self.switch_last_stop_error = ""
         self.connection_generation += 1
         self.motor_error = ""
         # 重连后重新计数，避免沿用上一次连接的帧数掩盖「这次一帧都没读到」。
@@ -808,10 +865,19 @@ class NativeHidReader:
             self.frames_received = 0
             self.last_report_id = 0
             self.unsupported_reports.clear()
+            self._unsupported_since = 0.0
+            self._corrupt_change_at = None
+            self._unsupported_count = 0
+            self._switch_nacks.clear()
+            self._switch_nack_exhausted.clear()
+            self._switch_nack_recovered.clear()
+            self._last_switch_nack_at = 0.0
+            self._last_switch_nack_generation = None
             self.read_attempts = 0
             self.read_timeouts = 0
             self.handshake_results.clear()
-            self._last_valid_at = 0.0
+            self._last_change_at = self._last_valid_at = 0.0
+            self._last_packet_at = self._read_heartbeat = 0.0
             self._reading = Reading(connected=False, name=self.name)
             self.report_mode = ""
             self.recovery_attempts = 0
@@ -819,12 +885,23 @@ class NativeHidReader:
             self._seen_bt_full = False
             self._last_recovery_at = 0.0
             self._last_keepalive_at = 0.0
+            self._last_feedback_write_at = 0.0
         self.connected = True
-        self._init_device(handle)
-        self._thread = threading.Thread(
-            target=self._loop, name=f"hid-{self.vid:04x}-{self.pid:04x}", daemon=True
-        )
-        self._thread.start()
+        try:
+            self._init_device(handle)
+            self._thread = threading.Thread(
+                target=self._loop, name=f"hid-{self.vid:04x}-{self.pid:04x}", daemon=True
+            )
+            self._thread.start()
+            if self._is_dualsense and self._writable:
+                self._keepalive_thread = threading.Thread(
+                    target=self._keepalive_loop, args=(self.connection_generation,),
+                    name="petitpad-ds-keepalive", daemon=True,
+                )
+                self._keepalive_thread.start()
+        except Exception:
+            self.close()
+            raise
         return True
 
     def _request_full_report(self, handle) -> bool:
@@ -905,7 +982,7 @@ class NativeHidReader:
                             kernel32.GetOverlappedResult(
                                 handle, ctypes.byref(ov), ctypes.byref(written), False
                             )
-                        )
+                        ) and written.value == len(payload)
                     # 超时后取消并等待异步 I/O 终态，确保内核不再访问 OVERLAPPED / 缓冲区 / 事件
                     kernel32.CancelIoEx(handle, ctypes.byref(ov))
                     completed = bool(
@@ -913,8 +990,9 @@ class NativeHidReader:
                             handle, ctypes.byref(ov), ctypes.byref(written), True
                         )
                     )
-                    return completed
-                return True
+                    return completed and written.value == len(payload)
+                # 同步写入也必须核对实际写入字节数，短写不是完整报告成功。
+                return written.value == len(payload)
             finally:
                 kernel32.CloseHandle(event)
         except OSError:
@@ -952,7 +1030,9 @@ class NativeHidReader:
 
     @property
     def usb_feedback_ready(self):
-        return (self.connected and self.vid == SONY_VID and self.pid in DUALSENSE_PIDS
+        # 只读打开的 DualSense USB 不得报告为可写入震动：输入可用 ≠ 震动输出可用。
+        return (self.connected and self._writable
+                and self.vid == SONY_VID and self.pid in DUALSENSE_PIDS
                 and self.transport == "hid-usb" and self.report_mode == REPORT_MODE_USB_FULL
                 and self.input_len == 64 and self.output_len == 48 and not self._bluetooth_path)
 
@@ -972,6 +1052,45 @@ class NativeHidReader:
         )
 
     @property
+    def switch_init_mode(self) -> str:
+        """Classify NS Pro rumble init state from *consistent* evidence only.
+
+        One of: 标准模式已确认 / 兼容模式已确认 / 兼容模式待验证 /
+        输入正常但震动能力未知 / 震动初始化失败 / 震动明确被拒绝 / 非NS设备。
+        A lone ``ack48=True`` is never sufficient: contradictory ACKs and the
+        current report mode are always considered.
+        """
+        if self._is_switch2:
+            return ("兼容模式已确认" if self.connected and self._writable
+                    and self.transport == "hid-usb" and self.frames_received
+                    and self.handshake_results.get("winusb") else "震动初始化失败")
+        if not (self.connected and self.vid == NINTENDO_VID and self.pid in SWITCH_PRO_PIDS):
+            return "非NS设备"
+        if not self._writable:
+            return "震动初始化失败"
+        ack03 = self.handshake_results.get("ack03")
+        ack48 = self.handshake_results.get("ack48")
+        # 单次迟到 NACK 不再永久拒绝：先进入有界重试，只有重试耗尽（或设备
+        # 真正不支持）才维持“震动明确被拒绝”，保留最终拒绝语义。
+        if self._switch_nack_rejected("ack48") or self._switch_nack_rejected("ack03"):
+            return "震动明确被拒绝"
+        wrote = bool(self.handshake_results.get("03-30")
+                     and self.handshake_results.get("48-01"))
+        if not wrote:
+            return "震动初始化失败"
+        if self.frames_received <= 0:
+            return "输入正常但震动能力未知"
+        # 写入完成且无 NACK：区分标准模式（ack48 明确成功）与兼容模式
+        # （0x48 无逐包 ACK，需可靠设备身份 + 当前有效输入报告）。
+        if ack48 is True:
+            return "标准模式已确认"
+        reliable = bool(self.name and any(
+            token in self.name.lower() for token in ("pro controller", "switch", "pro")))
+        if reliable and self.last_report_id in (0x30, 0x3F):
+            return "兼容模式已确认"
+        return "兼容模式待验证"
+
+    @property
     def switch_feedback_ready(self) -> bool:
         if self._is_switch2:
             return bool(self.connected and self._writable and self.transport == "hid-usb"
@@ -980,9 +1099,28 @@ class NativeHidReader:
             return False
         if not self._writable:
             return False
-        if "48-01" in self.handshake_results and not self.handshake_results["48-01"]:
-            return False
-        return True
+        # 统一走“一致性证据”判定：明确 NACK、矛盾 ACK、当前报告模式都会
+        # 参与判断，杜绝仅凭 ack48=True 认定所有初始化步骤成功。
+        return self.switch_init_mode in ("标准模式已确认", "兼容模式已确认")
+
+    @property
+    def switch_paced(self):
+        return self.vid == NINTENDO_VID and self.pid in SWITCH_PRO_PIDS
+
+    def switch_delay(self):
+        return max(0., self._switch_attempt_at + .030 - time.monotonic())
+
+    @property
+    def switch_status(self):
+        if not self.switch_paced:
+            return ""
+        if self._switch_nack_rejected("ack48"):
+            return "设备拒绝 0x48"
+        if not self.switch_feedback_ready:
+            return "震动初始化未完成"
+        if self.handshake_results.get("ack48"):
+            return "已收到 0x48 应答"
+        return "已写入，未确认应答（兼容模式）"
 
     @property
     def feedback_ready(self) -> bool:
@@ -1033,9 +1171,12 @@ class NativeHidReader:
             if handle is None:
                 return False
             try:
+                self.output_attempts += 1
                 ok = self._write_raw(handle, packet)
                 if ok:
+                    self.written_left, self.written_right = packet[4]/255, packet[3]/255
                     self.motor_error = ""
+                    self._last_feedback_write_at = time.monotonic()
                 else:
                     self.motor_error = "DualSense USB 反馈写入失败，请检查数据线连接"
                 return ok
@@ -1060,9 +1201,12 @@ class NativeHidReader:
             if handle is None:
                 return False
             try:
+                self.output_attempts += 1
                 ok = self._write_raw(handle, payload)
                 if ok:
+                    self.written_left, self.written_right = usb_pkt[4]/255, usb_pkt[3]/255
                     self.motor_error = ""
+                    self._last_feedback_write_at = time.monotonic()
                 else:
                     self.motor_error = "DualSense 蓝牙反馈写入失败，请检查蓝牙连接稳定性"
                 return ok
@@ -1092,11 +1236,13 @@ class NativeHidReader:
                 self._last_ds4_rumble = None
                 return False
             try:
+                self.output_attempts += 1
                 ok = self._write_raw(handle, payload)
                 if ok:
+                    self.written_left, self.written_right = target[0]/255, target[1]/255
                     self._last_ds4_rumble = target
-                    if target != (0, 0):
-                        self.motor_error = ""
+                    # 归零成功同样是通信恢复的证据，必须清除历史写入错误。
+                    self.motor_error = ""
                 else:
                     self._last_ds4_rumble = None
                     self.motor_error = "DualShock 4 震动写入失败，请检查连接"
@@ -1104,53 +1250,205 @@ class NativeHidReader:
             finally:
                 self._release_handle()
 
-    def write_switch_rumble(self, left: float, right: float) -> bool:
+    def write_switch_rumble(self, left: float, right: float, hz=()) -> bool:
         """Send HD Rumble (0x10) or HD Rumble 2 (0x02) from mixer levels."""
         with self._output_lock:
             if not self.switch_feedback_ready:
                 self._last_switch_rumble = None
                 return False
+            # 紧急停止/静音配置变化可能在写入进行中发生；每个后续报文字节前
+            # 复查代次，停止后绝不再提交新的非零备用包。
+            cancel_gen = getattr(self, "_output_cancel_generation", 0)
             if self._is_switch2:
                 rumble_bytes = switch2.rumble_packet(left, right, 0)
                 neutral = switch2.NEUTRAL
+                # Switch 2 不走 switch_paced 的 30ms 时序，但设备级持续保护
+                # 必须看到实际编码后的左右振幅，不能永远记录为零。
+                s2_left, s2_right = switch2.rumble_levels(rumble_bytes)
             else:
                 l_amp = min(.85, max(0., left) / .45 * .85)
                 r_amp = min(.85, max(0., right) / .45 * .85)
+                hf, lf, hr, lr = hz or (280., 140., 340., 170.)
                 rumble_bytes = (
-                    encode_switch_hd_rumble(l_amp, high_freq=280.0, low_freq=140.0)
-                    + encode_switch_hd_rumble(r_amp, high_freq=340.0, low_freq=170.0)
+                    encode_switch_hd_rumble(l_amp, high_freq=hf, low_freq=lf)
+                    + encode_switch_hd_rumble(r_amp, high_freq=hr, low_freq=lr)
                 )
                 neutral = SWITCH_PRO_NEUTRAL_RUMBLE * 2
             now = time.monotonic()
             if rumble_bytes == self._last_switch_rumble:
                 if rumble_bytes == neutral or (now - self._last_switch_rumble_at) < self.rumble_refresh:
                     return True
+            generation = self.connection_generation
+            if self.switch_paced:
+                delay = self.switch_delay()
+                if delay:
+                    time.sleep(delay)  # dedicated writer, never the input loop
+                if generation != self.connection_generation or not self.switch_feedback_ready:
+                    return False
+                # 刚收到 NACK 的冷却期内不再提交新的非零包；冷却结束后再由
+                # _maybe_retry_switch_nack() 重发握手并恢复输出。
+                if (rumble_bytes != neutral
+                        and self._last_switch_nack_generation == generation
+                        and now - self._last_switch_nack_at < SWITCH_NACK_COOLDOWN):
+                    return False
             handle = self._acquire_handle()
             if handle is None:
                 self._last_switch_rumble = None
                 return False
             try:
                 sequence = self._next_pkt()
+                # 任何非零报告一旦提交给底层 I/O 尝试，硬件就可能已经起振；
+                # 在此之前记录 attempt 代次，保证 NACK/超时/不确定结果后仍可
+                # 通过独立的紧急中性停止清理（问题3.1）。
+                if rumble_bytes != neutral:
+                    self._last_nonzero_attempt_generation = generation
+                    self.nonzero_write_uncertain = True
+                    self.hardware_may_be_active = True
+                if cancel_gen != getattr(self, "_output_cancel_generation", 0):
+                    self._last_switch_rumble = None
+                    return False
                 if self._is_switch2:
+                    stamp = time.monotonic()
+                    self._switch_attempt_at = stamp
+                    self.output_attempts += 1
+                    self._output_times = tuple(t for t in self._output_times if t > stamp-1) + (stamp,)
                     ok = self._write_raw(handle, switch2.rumble_packet(left, right, sequence))
                 else:
                     base = bytes((0x10, sequence)) + rumble_bytes
-                    for size in self._switch_sizes():
+                    for index, size in enumerate(self._switch_sizes()):
+                        if index:
+                            time.sleep(self.switch_delay())
+                            if cancel_gen != getattr(self, "_output_cancel_generation", 0):
+                                self._last_switch_rumble = None
+                                return False
+                        if generation != self.connection_generation or not self.switch_feedback_ready:
+                            self._last_switch_rumble = None
+                            return False
+                        if (rumble_bytes != neutral
+                                and self._last_switch_nack_generation == generation
+                                and time.monotonic() - self._last_switch_nack_at < SWITCH_NACK_COOLDOWN):
+                            self._last_switch_rumble = None
+                            return False
+                        stamp = time.monotonic()
+                        if self._switch_attempt_at > 0:
+                            gap = (stamp - self._switch_attempt_at) * 1000
+                            self.output_min_gap_ms = round(min(gap, self.output_min_gap_ms or gap), 2)
+                        self._switch_attempt_at = stamp
+                        self.output_attempts += 1
+                        self._output_times = tuple(t for t in self._output_times if t > stamp-1) + (stamp,)
                         ok = self._write_raw(handle, base.ljust(size, b"\0"))
                         if ok:
                             self._switch_report_len = size
                             break
                 if ok:
                     self._last_switch_rumble = rumble_bytes
-                    self._last_switch_rumble_at = now
+                    self._last_switch_rumble_at = time.monotonic()
                     if rumble_bytes != neutral:
-                        self.motor_error = ""
+                        # 成功写入：既记 attempt 也记 success，清除“结果不确定”。
+                        self._switch_nonzero_generation = generation
+                        self._last_nonzero_success_generation = generation
+                        self.nonzero_write_uncertain = False
+                        self._switch_nonzero_at = time.monotonic()
+                    if self.switch_paced:
+                        self.written_left = l_amp if rumble_bytes[:4] != SWITCH_PRO_NEUTRAL_RUMBLE else 0.
+                        self.written_right = r_amp if rumble_bytes[4:] != SWITCH_PRO_NEUTRAL_RUMBLE else 0.
+                    elif self._is_switch2:
+                        self.written_left = s2_left if rumble_bytes != neutral else 0.
+                        self.written_right = s2_right if rumble_bytes != neutral else 0.
+                    if rumble_bytes == neutral:
+                        self._record_switch_stop(generation)
+                    self.motor_error = ""  # 成功写入（含归零）必须清除历史错误
                 else:
                     self._last_switch_rumble = None
+                    # 写入明确失败但非零尝试已提交：硬件状态仍未知，保留 uncertain
+                    # 供紧急停止；不虚报 success generation。
                     self.motor_error = "震动写入失败，请检查 USB 或蓝牙连接"
                 return ok
             finally:
                 self._release_handle()
+
+    def _record_switch_stop(self, generation):
+        self.written_left = self.written_right = 0.
+        self._last_nonzero_success_generation = None
+        self.nonzero_write_uncertain = False
+        self.hardware_may_be_active = False
+        self.last_stop_success_generation = generation
+        self.switch_last_stop_error = ""
+
+    def can_attempt_emergency_stop(self) -> bool:
+        """独立的安全清理资格：不依赖普通启震状态或 ACK。
+
+        只允许对已确认身份、当前代次曾尝试过非零输出且仍物理连接的设备
+        发送中性报告；不向未知设备或只读接口发送任何厂商报文。
+        """
+        # 只要本代次“尝试过”非零写入（无论成功/失败/结果不确定），硬件就可能
+        # 处于驱动状态，必须允许安全中性停止。仅用 success generation 会漏掉
+        # 已提交但返回失败的写入（迟到 NACK / 超时）。
+        attempted = (self._last_nonzero_attempt_generation == self.connection_generation
+                     or self._switch_nonzero_generation == self.connection_generation)
+        return bool(self.switch_paced and not self._is_switch2
+                    and self.connected and self._writable and attempted)
+
+    def emergency_stop_switch(self) -> bool:
+        """迟到 NACK / 初始化失败后的初代 Pro 归零路径（仅中性报告）。"""
+        with self._output_lock:
+            if not self.can_attempt_emergency_stop():
+                return False
+            generation = self.connection_generation
+            delay = self.switch_delay()
+            if delay:
+                time.sleep(delay)  # 仅输出线程；绝不阻塞输入线程
+            if generation != self.connection_generation or not self.connected:
+                return False
+            handle = self._acquire_handle()
+            if handle is None:
+                return False
+            try:
+                self.switch_stop_attempts += 1
+                packet = bytes((0x10, self._next_pkt())) + SWITCH_PRO_NEUTRAL_RUMBLE * 2
+                ok = False
+                # 与正常震动路径统一发送时序：每一次实际写入尝试（含失败尝试）
+                # 都记录时间戳并遵守最小间隔，64B 失败后 49B 备用不再瞬间连发。
+                for index, size in enumerate(self._switch_sizes()):
+                    if index:
+                        wait = self.switch_delay()
+                        if wait:
+                            time.sleep(wait)
+                        if generation != self.connection_generation or not self.connected:
+                            return False
+                    stamp = time.monotonic()
+                    if self._switch_attempt_at > 0:
+                        gap = (stamp - self._switch_attempt_at) * 1000
+                        self.output_min_gap_ms = round(min(gap, self.output_min_gap_ms or gap), 2)
+                    self._switch_attempt_at = stamp
+                    self.output_attempts += 1
+                    self._output_times = tuple(t for t in self._output_times if t > stamp - 1) + (stamp,)
+                    ok = self._write_raw(handle, packet.ljust(size, b"\0"))
+                    if ok:
+                        self._switch_report_len = size
+                        break
+                if ok:
+                    self.switch_stop_successes += 1
+                    self._last_switch_rumble = None
+                    self._last_switch_rumble_at = time.monotonic()
+                    self._switch_attempt_at = time.monotonic()
+                    self._record_switch_stop(generation)
+                    self.motor_error = ""
+                else:
+                    self.switch_last_stop_error = "中性停止报告写入失败"
+                return ok
+            finally:
+                self._release_handle()
+
+    def force_zero(self, state):
+        with self._output_lock:
+            self._last_switch_rumble = self._last_ds4_rumble = None
+            ok = self.write_output(state)
+            if not ok and self.can_attempt_emergency_stop():
+                # 普通输出资格被 NACK / 初始化失败撤销后，仍允许清理本代次
+                # 之前输出过的非零震动；不发送任何非零数据。
+                ok = self.emergency_stop_switch()
+            return ok
 
     def write_output(self, state) -> bool:
         if self.usb_feedback_ready:
@@ -1160,7 +1458,7 @@ class NativeHidReader:
         if self.ds4_feedback_ready:
             return self.write_ds4_rumble(state.left, state.right)
         if self.switch_feedback_ready:
-            return self.write_switch_rumble(state.left, state.right)
+            return self.write_switch_rumble(state.left, state.right, getattr(state, "switch_hz", ()))
         return False
 
     def rumble(self, strength: float = 0.45, duration: float = 0.22) -> bool:
@@ -1193,16 +1491,14 @@ class NativeHidReader:
             if ok:
                 def _stop_motor() -> None:
                     time.sleep(max(0.05, min(0.8, duration)))
-                    stop_handle = self._acquire_handle()
-                    if stop_handle is None:
-                        return
-                    try:
-                        off = bytearray(48)
-                        off[0] = 0x02
-                        off[1] = 0x03
-                        self._write_raw(stop_handle, bytes(off))
-                    finally:
-                        self._release_handle()
+                    with self._output_lock:
+                        stop_handle = self._acquire_handle()
+                        if stop_handle is None:
+                            return
+                        try:
+                            self._write_raw(stop_handle, self._dualsense_stop_payload_locked())
+                        finally:
+                            self._release_handle()
 
                 threading.Thread(target=_stop_motor, daemon=True).start()
             return ok
@@ -1260,36 +1556,54 @@ class NativeHidReader:
         if ok and auto_off and (high > 0.0 or low > 0.0 or trigger_strength > 0.0):
             def _stop() -> None:
                 time.sleep(max(0.02, min(1.0, duration)))
-                stop_handle = self._acquire_handle()
-                if stop_handle is None:
-                    return
-                try:
-                    off = build_usb_report(0.0, trigger_strength=0.0)
-                    self._write_raw(stop_handle, self._to_output_bytes(off))
-                finally:
-                    self._release_handle()
+                with self._output_lock:
+                    stop_handle = self._acquire_handle()
+                    if stop_handle is None:
+                        return
+                    try:
+                        self._write_raw(stop_handle, self._dualsense_stop_payload_locked())
+                    finally:
+                        self._release_handle()
 
             threading.Thread(target=_stop, daemon=True).start()
         return ok
 
-    def clear_feedback(self) -> bool:
-        """立即关闭握把与扳机效果。"""
-        from .haptics import build_usb_report
+    def _dualsense_stop_payload_locked(self) -> bytes:
+        """Build explicit classic-motor stop bytes for the active transport (caller holds _output_lock)."""
+        from .feedback_device import RESET
+        from .haptics import build_bt_report
 
-        if self.switch_feedback_ready:
-            return self.write_switch_rumble(0., 0.)
-        if self.ds4_feedback_ready:
-            return self.write_ds4_rumble(0., 0.)
-        if self.usb_feedback_ready or not self.connected or self.vid != SONY_VID or self.pid not in DUALSENSE_PIDS:
-            return False
-        handle = self._acquire_handle()
-        if handle is None:
-            return False
-        try:
-            off = build_usb_report(0.0, trigger_strength=0.0)
-            return self._write_raw(handle, self._to_output_bytes(off))
-        finally:
-            self._release_handle()
+        usb = RESET.encode()
+        if self.transport == "hid-bt" or self.dualsense_bt_feedback_ready:
+            seq = self._bt_seq & 0x0F
+            self._bt_seq += 1
+            return build_bt_report(usb[1:48], sequence=seq)
+        return usb
+
+    def clear_feedback(self) -> bool:
+        """立即关闭握把与扳机效果（含 USB DualSense 传统马达显式归零）。"""
+        with self._output_lock:
+            self._last_switch_rumble = self._last_ds4_rumble = None
+            if self.switch_feedback_ready:
+                return self.write_switch_rumble(0., 0.)
+            if self.ds4_feedback_ready:
+                return self.write_ds4_rumble(0., 0.)
+            if not self.connected or self.vid != SONY_VID or self.pid not in DUALSENSE_PIDS:
+                return False
+            handle = self._acquire_handle()
+            if handle is None:
+                return False
+            try:
+                payload = self._dualsense_stop_payload_locked()
+                ok = self._write_raw(handle, payload)
+                if ok:
+                    self.motor_error = ""
+                    self._last_feedback_write_at = time.monotonic()
+                else:
+                    self.motor_error = "DualSense 停止震动写入失败，请检查连接"
+                return ok
+            finally:
+                self._release_handle()
 
     def _to_output_bytes(self, usb_report: bytes) -> bytes:
         """按传输方式把 48 字节 USB 报告转成实际写入的字节。"""
@@ -1326,10 +1640,10 @@ class NativeHidReader:
         finally:
             self._release_handle()
 
-    def _recover_switch_full_mode(self) -> None:
-        """蓝牙 Switch Pro 停在 0x3F 简化模式时，节流地重新请求 0x30 连续完整报告与震动开关。"""
+    def _recover_switch_full_mode(self, *, force: bool = False) -> None:
+        """重发 0x03/0x48，恢复 0x30 完整报告与震动；NACK 重试走 force 路径。"""
         now = time.monotonic()
-        if self._last_recovery_at and now - self._last_recovery_at < RECOVERY_COOLDOWN:
+        if not force and self._last_recovery_at and now - self._last_recovery_at < RECOVERY_COOLDOWN:
             return
         self._last_recovery_at = now
         self.recovery_attempts += 1
@@ -1344,41 +1658,124 @@ class NativeHidReader:
             with self._lock:
                 if ok_30:
                     self.handshake_results["03-30"] = True
+                    self._switch_nacks.pop("ack03", None)
+                    self._switch_nack_exhausted.discard("ack03")
+                    self._switch_nack_recovered.add("ack03")
                 if ok_48:
                     self.handshake_results["48-01"] = True
+                    self._switch_nacks.pop("ack48", None)
+                    self._switch_nack_exhausted.discard("ack48")
+                    self._switch_nack_recovered.add("ack48")
         finally:
             self._release_handle()
+
+    def _switch_nack_rejected(self, key: str) -> bool:
+        """NACK 是否已用尽重试预算；未用尽时不再视为永久拒绝。
+
+        直接写入 handshake_results[key]=False（测试与显式拒绝路径）仍按最终
+        拒绝处理；只有经由 _handle_frame 记录、仍在重试预算内的 NACK 才放宽。
+        """
+        with self._lock:
+            if key in self._switch_nack_recovered:
+                return False
+            state = self._switch_nacks.get(key)
+            if state is not None:
+                return int(state["retries"]) >= SWITCH_NACK_MAX_RETRIES
+            return key in self._switch_nack_exhausted or self.handshake_results.get(key) is False
+
+    def _maybe_retry_switch_nack(self) -> None:
+        """按冷却与次数上限重发握手子命令，杜绝一次迟到 NACK 永久停震。"""
+        if not (self.switch_paced and not self._is_switch2 and self.connected and self._writable):
+            return
+        now = time.monotonic()
+        with self._lock:
+            pending = [key for key, state in self._switch_nacks.items()
+                       if int(state["retries"]) < SWITCH_NACK_MAX_RETRIES
+                       and now - float(state["at"]) >= SWITCH_NACK_COOLDOWN]
+            for key in pending:
+                state = self._switch_nacks[key]
+                state["retries"] = int(state["retries"]) + 1
+                if int(state["retries"]) >= SWITCH_NACK_MAX_RETRIES:
+                    # 仍保留握手诊断，但维持“真实不支持”的最终拒绝语义。
+                    self._switch_nack_exhausted.add(key)
+        if pending:
+            self._recover_switch_full_mode(force=True)
+
+    def _keepalive_loop(self, generation: int) -> None:
+        # 即使保活本身卡在 WriteFile，也不占用接收输入报告的线程。
+        while self.connected and self.connection_generation == generation:
+            if self._stop.wait(.5) or self.connection_generation != generation:
+                break
+            self._maybe_keepalive()
 
     def _maybe_keepalive(self) -> None:
         """蓝牙 DualSense 周期性零强度保活，减少链路回落到 0x01 简化报告。
 
         发送的是 build_usb_report(0.0, trigger_strength=0.0)：flags=0、马达=0、
-        自适应扳机块为 disengage(0x05)，**不含任何震动或阻力**，与已停用的
-        自动触觉反馈无关。仅用于让 HID 输出通道保持活跃，USB 设备不发送。
+        自适应扳机块为 disengage(0x05)，**不含任何震动或阻力**，并会退出传统
+        马达仿真、恢复音频触觉模式。仅用于让 HID 输出通道保持活跃，USB 设备不发送。
+
+        与震动输出线程共用 _output_lock 和序号计数；若近期有真实震动写入则跳过，
+        避免保活包覆盖正在输出的震动或打乱蓝牙序号。
         """
         if not self._is_dualsense or self.transport != "hid-bt":
             return
         now = time.monotonic()
         if self._last_keepalive_at and now - self._last_keepalive_at < KEEPALIVE_INTERVAL:
             return
-        self._last_keepalive_at = now
-        handle = self._acquire_handle()
-        if handle is None:
+        if self._last_feedback_write_at and now - self._last_feedback_write_at < KEEPALIVE_INTERVAL:
+            return
+        if not self._output_lock.acquire(blocking=False):
             return
         try:
-            from .haptics import build_usb_report
+            now = time.monotonic()
+            if self._stop.is_set() or not self.connected or not self._writable or self.transport != "hid-bt":
+                return
+            if self._last_feedback_write_at and now - self._last_feedback_write_at < KEEPALIVE_INTERVAL:
+                return
+            if self._last_keepalive_at and now - self._last_keepalive_at < KEEPALIVE_INTERVAL:
+                return
+            self._last_keepalive_at = now
+            handle = self._acquire_handle()
+            if handle is None:
+                return
+            try:
+                from .haptics import build_bt_report, build_usb_report
 
-            off = build_usb_report(0.0, trigger_strength=0.0)
-            if self._write_raw(handle, self._to_output_bytes(off)):
-                self.keepalives_sent += 1
+                off = build_usb_report(0.0, trigger_strength=0.0)
+                seq = self._bt_seq & 0x0F
+                self._bt_seq += 1
+                payload = build_bt_report(off[1:48], sequence=seq)
+                if self._write_raw(handle, payload):
+                    self.keepalives_sent += 1
+            finally:
+                self._release_handle()
         finally:
-            self._release_handle()
+            self._output_lock.release()
 
     def _handle_frame(self, raw: bytes) -> None:
         """处理一帧原生 HID 输入（同步；供 _loop 与回归测试共用）。"""
         if not raw:
             return
         rid = int(raw[0])
+        if self.switch_paced and rid == 0x21 and len(raw) >= 15 and raw[14] in (3, 0x48):
+            nack_key = f"ack{raw[14]:02x}"
+            acknowledged = bool(raw[13] & 0x80)
+            with self._lock:
+                self.handshake_results[nack_key] = acknowledged
+                if acknowledged:
+                    # 迟到的 ACK 必须撤销此前的拒绝标记，否则一次干扰就永久停震。
+                    self._switch_nacks.pop(nack_key, None)
+                    self._switch_nack_exhausted.discard(nack_key)
+                else:
+                    self._switch_nack_recovered.discard(nack_key)
+                    self._last_switch_nack_at = time.monotonic()
+                    self._last_switch_nack_generation = self.connection_generation
+                    state = self._switch_nacks.setdefault(
+                        nack_key, {"at": 0.0, "count": 0, "retries": 0})
+                    state["at"] = time.monotonic()
+                    state["count"] = int(state["count"]) + 1
+            return
         parsed = parse_hid_report(
             self.vid,
             self.pid,
@@ -1389,6 +1786,7 @@ class NativeHidReader:
         recover = False
         recover_switch = False
         with self._lock:
+            self._last_packet_at = time.monotonic()
             if parsed is not None:
                 reading, battery = parsed
                 mode = reading.report_mode or ""
@@ -1398,7 +1796,14 @@ class NativeHidReader:
                 elif rid == 0x01:
                     # 蓝牙简化模式同样要按 hid-bt 发 output report，否则
                     # 少了 0x31 头与 CRC32，保活 / 恢复包设备根本不认。
-                    self.transport = "hid-bt" if mode == REPORT_MODE_BT_SIMPLE else "hid-usb"
+                    # 已经确认的蓝牙证据（路径 / 0x11 或 0x31 完整帧 / 49B
+                    # 端点）永远优先；一帧可解析的 0x01 不能把 DS4 切回 USB。
+                    bt_evidence = bool(
+                        self._bluetooth_path or self._seen_bt_full
+                        or mode == REPORT_MODE_BT_SIMPLE
+                        or self.input_len == 49 or self.output_len == 49
+                    )
+                    self.transport = "hid-bt" if bt_evidence else "hid-usb"
                 elif self._is_switch2:
                     self.transport = "hid-bt" if self._bluetooth_path else "hid-usb"
                 elif rid in (0x30, 0x3F):
@@ -1423,9 +1828,19 @@ class NativeHidReader:
                 if mode:
                     self.report_mode = mode
                 reading.report_mode = self.report_mode
+                prev = self._reading
+                if (self.frames_received == 1 or prev.pressed != reading.pressed
+                        or (prev.left_x, prev.left_y, prev.right_x, prev.right_y, prev.left_trigger, prev.right_trigger)
+                        != (reading.left_x, reading.left_y, reading.right_x, reading.right_y,
+                            reading.left_trigger, reading.right_trigger)):
+                    self._last_change_at = self._last_packet_at
                 self._reading = reading
                 # 记录有效帧时刻：read() 用它在输入停滞时释放旧按键（H2）。
-                self._last_valid_at = time.monotonic()
+                self._last_valid_at = self._last_packet_at
+                # 任何合法帧都证明解析路径仍活着，清零未解析帧累积。
+                self._unsupported_since = 0.0
+                self._unsupported_count = 0
+                self._corrupt_change_at = None
                 if battery is not None:
                     self.battery = battery
                 recover = mode == REPORT_MODE_BT_SIMPLE and self._is_dualsense
@@ -1440,12 +1855,35 @@ class NativeHidReader:
                 # 记下报文 ID，界面可直接告诉用户「卡在哪一帧」。
                 self.last_report_id = rid
                 self.unsupported_reports[rid] = self.unsupported_reports.get(rid, 0) + 1
+                if not self._unsupported_since:
+                    self._unsupported_since = self._last_packet_at
+                self._unsupported_count += 1
+                # A truncated change report may be the only release packet.
+                # Do not expire silence, unrelated replies or valid long holds.
+                if (rid in (0x3F, 0x30) and self._change_only_input()
+                        and self._corrupt_change_at is None):
+                    self._corrupt_change_at = self._last_packet_at
+                # 持续到达的未知帧不能无限等待：先尝试协议恢复，若仍不恢复
+                # 则由 input_stalled() 触发 reader 重建（重建前会安全归零）。
+                if (self._unsupported_count >= UNSUPPORTED_STREAK_MIN
+                        and self._last_packet_at - self._unsupported_since >= HID_INPUT_STALE_SECONDS):
+                    recover = self._is_dualsense
+                    recover_switch = self.switch_paced and self._writable
         if recover:
             self._recover_full_report()
         elif recover_switch:
             self._recover_switch_full_mode()
 
     def _loop(self) -> None:
+        # A dead worker must never leave a permanently "connected" handle.
+        try:
+            self._read_loop()
+        finally:
+            # On an intentional stop close() owns the connection transition.
+            if not self._stop.is_set():
+                self.connected = False
+
+    def _read_loop(self) -> None:
         kernel32 = self._k32()
         if kernel32 is None:
             self.connected = False
@@ -1462,7 +1900,7 @@ class NativeHidReader:
                 with self._lock:
                     self.handshake_results["winusb"] = ready
             while not self._stop.is_set():
-                self._maybe_keepalive()
+                self._maybe_retry_switch_nack()
                 handle = self._acquire_handle()
                 if handle is None:
                     break
@@ -1473,6 +1911,7 @@ class NativeHidReader:
                     # 诊断计数与 diag_snapshot() 并发读写，统一持锁递增。
                     with self._lock:
                         self.read_attempts += 1
+                        self._read_heartbeat = time.monotonic()
                     ok = kernel32.ReadFile(
                         handle,
                         buf,
@@ -1547,25 +1986,82 @@ class NativeHidReader:
             report_mode=self.report_mode,
         )
 
+    def _change_only_input(self) -> bool:
+        # Last raw report may be a handshake reply, not the last input mode.
+        # A truncated report with this prefix does not establish the mode.
+        return self._reading.last_report_id == "0x3F"
+
+    def _change_reader_failed(self, now):
+        # ReadFile normally finishes or is cancelled every READ_WAIT_MS, even
+        # without any state changes. Measure worker progress, not report age.
+        return (self._stop.is_set() or self._handle in (None, 0, INVALID_HANDLE_VALUE)
+                or self._thread is None or not self._thread.is_alive()
+                or now - (self._read_heartbeat or self._opened_at) > 2.)
+
+    def unsupported_input_stalled(self, now: float) -> bool:
+        """持续收到无法解析的报告时判定为失效，交给设备管理器重建 reader。
+
+        只看「连续」未解析帧：中间任何一帧合法输入都会清零计数。这样瞬断、
+        握手应答等零星未知帧不会误触发重开，而格式永久切换能在 0.75 秒内恢复。
+        """
+        with self._lock:
+            if (self._corrupt_change_at is not None
+                    and now - self._corrupt_change_at >= HID_INPUT_STALE_SECONDS):
+                return True
+            return bool(
+                self._unsupported_since
+                and self._unsupported_count >= UNSUPPORTED_STREAK_MIN
+                and now - self._unsupported_since >= HID_INPUT_STALE_SECONDS
+            )
+
+    def input_stalled(self, now: float) -> bool:
+        """重开静默流，以及持续输出未知报告格式的「在线假死」流。"""
+        if self.unsupported_input_stalled(now):
+            return True
+        with self._lock:
+            if self.frames_received and self._change_only_input() and self.connected and self._opened_at:
+                return self._change_reader_failed(now)
+            if not self.connected or not self._opened_at or self._change_only_input():
+                return False
+            # Streaming readers must make progress even if a driver blocks
+            # inside GetOverlappedResult and the timeout counter stops growing.
+            # Allow the initial handshake and keep change-only endpoints above exempt.
+            if now - self._opened_at < 6.0:
+                return False
+            if self._read_heartbeat and now - self._read_heartbeat >= 3.0:
+                return True
+            if self._thread is not None and not self._thread.is_alive():
+                return True
+            return (now - (self._last_valid_at or self._opened_at) >= 6.0
+                    and (self.read_timeouts >= 8 or self.read_attempts >= 8))
+
     def diag_snapshot(self) -> dict[str, object]:
         """只读诊断快照：线程安全地取出「为什么读不到帧」的计数与结果。"""
         with self._lock:
             attempts = self.read_attempts
+            valid, changed, packet = self._last_valid_at, self._last_change_at, self._last_packet_at
             timeouts = self.read_timeouts
             unsupported = dict(self.unsupported_reports)
             handshake = dict(self.handshake_results)
+            streak = self._unsupported_count
         return {
             "hid_read_attempts": attempts,
+            "last_valid": valid, "last_change": changed, "last_packet": packet,
             "hid_read_timeouts": timeouts,
             "hid_unsupported": ", ".join(
                 f"0x{rid:02X}×{count}" for rid, count in sorted(unsupported.items())
             ),
+            "hid_unsupported_streak": streak,
             "hid_handshake": ", ".join(
                 f"{name}:{'ok' if ok else 'fail'}" for name, ok in sorted(handshake.items())
             ),
         }
 
     def read(self) -> Reading:
+        now = time.monotonic()
+        # 先取失效判据，再进入 _lock：unsupported_input_stalled() 自身持锁，
+        # 而 _lock 是不可重入的普通 Lock，绝不能嵌套获取。
+        unsupported = self.unsupported_input_stalled(now)
         with self._lock:
             if not self.connected:
                 return Reading(connected=False)
@@ -1573,16 +2069,30 @@ class NativeHidReader:
                 # 句柄在线但一帧都没解析出来，不能再报「断连」：daemon 会因
                 # connected=False 整帧丢弃输入并清空状态，形成永久静默。
                 return self._neutral_reading(frames=0)
-            # 有过有效帧，但距最后一帧已超过有效期 → 旧按键/摇杆必须释放。
-            # Switch Pro 蓝牙 0x3F 简化模式只在状态变化时发包，采用更长有效期防止静置误判过期。
-            stale_limit = (
-                HID_BT_SIMPLE_SWITCH_STALE_SECONDS
-                if self.last_report_id == 0x3F
-                else HID_INPUT_STALE_SECONDS
-            )
+            # 读线程/句柄已经死亡时优先如实报断连，不能被未解析帧掩盖。
+            if self._change_only_input() and self._opened_at and self._change_reader_failed(now):
+                return Reading(connected=False, data_ok=False)
+            # 持续未解析帧：变化式报告设备原本会一直回放旧 Reading，按键卡住；
+            # 流式设备则已 data_ok=False。统一返回安全中立帧，让 daemon 释放
+            # 全部按键与扳机，再由 input_stalled() 触发 reader 重建。
+            if unsupported:
+                return self._neutral_reading(frames=self.frames_received)
+            # 变化式上报设备（Switch Pro 蓝牙 0x3F 简化报告）：只在按键/摇杆
+            # 状态发生变化时才发包。持续按住扳机钓鱼时数分钟没有任何新报告是
+            # 正常协议行为，绝不是数据流中断。此前用 5 秒墙钟有效期把「无变化」
+            # 误判成「数据过期」返回中立帧，导致左扳机钓鱼约 5 秒被强制松手（问题 C）。
+            # 变化式报告检查读线程进度和句柄健康，仅凭没有新输入不能判定掉线。
+            # 连续流式设备（0x30 完整报告 / Xbox / DualSense）仍保留 0.75 秒超时，
+            # 避免真实的流中断造成卡键。不是取消所有超时机制。
+            if self._change_only_input():
+                # A change-only endpoint cannot prove a release by silence.
+                # Keep digital holds but don't repeat effects on an old vector.
+                if time.monotonic() - self._last_valid_at >= HID_INPUT_STALE_SECONDS:
+                    return replace(self._reading, stale_motion=True)
+                return self._reading
             stale = (
                 self._last_valid_at > 0.0
-                and time.monotonic() - self._last_valid_at >= stale_limit
+                and time.monotonic() - self._last_valid_at >= HID_INPUT_STALE_SECONDS
             )
             if stale:
                 return self._neutral_reading(frames=self.frames_received)
@@ -1590,12 +2100,22 @@ class NativeHidReader:
 
     def close(self) -> None:
         self._stop.set()
-        if self.switch_feedback_ready and self._last_switch_rumble is not None:
-            self.clear_feedback()
-        elif self.ds4_feedback_ready and self._last_ds4_rumble not in (None, (0, 0)):
-            self.write_ds4_rumble(0., 0.)
-        elif self.dualsense_bt_feedback_ready:
-            self.clear_feedback()
+        # 扫描遗漏/重新打开前，只要句柄仍在线且可写，就先尝试一次安全归零。
+        # 不能只依赖缓存的“上次非零值”：DualSense USB 走另一条输出路径，
+        # NS Pro 收到迟到 NACK 后也会撤销 switch_feedback_ready。
+        if self.connected and self._writable:
+            try:
+                if self.switch_feedback_ready:
+                    self.clear_feedback()
+                elif self.can_attempt_emergency_stop():
+                    self.emergency_stop_switch()
+                elif self.ds4_feedback_ready:
+                    self.write_ds4_rumble(0., 0.)
+                elif self.usb_feedback_ready or self.dualsense_bt_feedback_ready:
+                    self.clear_feedback()
+            except (OSError, RuntimeError, ValueError):
+                # 关闭路径绝不能因清理失败而卡住； writer 的有限重试继续负责恢复。
+                pass
         with self._handle_lock:
             self._closing = True
             self.connected = False
@@ -1609,6 +2129,9 @@ class NativeHidReader:
                 pass
         if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=2.0)
+        maintenance = self._keepalive_thread
+        if maintenance is not None and maintenance is not threading.current_thread() and maintenance.is_alive():
+            maintenance.join(timeout=.5)
         handle_to_close = None
         with self._handle_lock:
             deadline = time.monotonic() + 2.0

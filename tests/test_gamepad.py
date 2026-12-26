@@ -1396,7 +1396,7 @@ class MenuNavigationTests(unittest.TestCase):
         self.assertEqual(ACTIONS_BY_ID["meal"].mode, "hold")
         self.assertEqual(DEFAULT_BINDINGS["precision_plant"], "dpad_left")
         self.assertEqual(DEFAULT_BINDINGS["camera"], "dpad_right")
-        # v4：短按 B=Esc(关闭当前界面/返回/手机)、长按 B=场景按钮；phone 留作独立可绑定 Esc；Menu 让给 F2
+        # v4：短按 B=Esc、长按 B=场景按钮；phone 留作独立可绑定 Esc；Menu 让给 F2
         self.assertEqual(DEFAULT_BINDINGS["close_ui"], "east")
         self.assertEqual(DEFAULT_BINDINGS["context_exit"], "east")
         self.assertEqual(DEFAULT_BINDINGS["phone"], "")
@@ -1554,7 +1554,7 @@ class HapticFeedbackTests(unittest.TestCase):
         bt = build_bt_report(usb[1:48], sequence=3)
         self.assertEqual(bt[0], OUTPUT_BT_REPORT_ID)
         self.assertEqual(len(bt), 1 + 1 + 1 + 47 + 24 + 4)  # 78
-        self.assertEqual(bt[1] & 0x0F, 3)
+        self.assertEqual((bt[1] >> 4) & 0x0F, 3)  # 高 4 位为递增序号（Linux/dualsensectl 约定）
         # CRC 覆盖 0xA2 种子 + 除末尾 4 字节外的全部报告字节
         import zlib
         expected = zlib.crc32(bytes([0xA2]) + bt[:-4]) & 0xFFFFFFFF
@@ -1913,7 +1913,12 @@ class StartupAndUiRobustnessTests(unittest.TestCase):
         started: list[bool] = []
         old_argv = sys.argv
         try:
-            with mock.patch.object(app_main, "_open_app_window"), \
+            # A real tray instance may already own the production mutex.
+            import uuid
+            lock = app_main.MappingInstanceLock("PetitPad-test-" + uuid.uuid4().hex)
+            with mock.patch.object(app_main, "MappingInstanceLock", return_value=lock), \
+                    mock.patch.object(app_main, "other_petitpad_count", return_value=0), \
+                    mock.patch.object(app_main, "_open_app_window"), \
                     mock.patch.object(app_main, "TrayIcon") as tray_cls, \
                     mock.patch.object(app_main, "Daemon") as daemon_cls:
                 tray_cls.return_value.start.return_value = False
@@ -2167,7 +2172,8 @@ class DeviceDiagnosticsTests(unittest.TestCase):
                 return False
 
         daemon.manager.xinput = FakeBackend()
-        self.assertFalse(daemon._maybe_switch_xinput_slot(100.0, dev0, Reading(connected=True, activity=1)))
+        daemon.manager.read = lambda dev: Reading(connected=True, right_trigger=.8)
+        self.assertFalse(daemon._maybe_switch_xinput_slot(99.0, dev0, Reading(connected=True, activity=1, left_x=.9)))
         self.assertTrue(daemon._maybe_switch_xinput_slot(100.0, dev0, Reading(connected=True, activity=0)))
         self.assertEqual(daemon._selected_device_id, dev1.device_id)
         self.assertIn("自动切换", hub.snapshot()["notice"])
@@ -2671,7 +2677,7 @@ class FramePacingP0_2AndP1_2Tests(unittest.TestCase):
         import gamepad.daemon as daemon_mod
         daemon = Daemon(hub=Hub(), fps=120)
         stop = threading.Event()
-        enum_calls, scan_calls, status_calls = [], [], []
+        enum_calls, scan_calls, status_calls, apply_locked = [], [], [], []
 
         def fake_enum():
             enum_calls.append(True)
@@ -2684,8 +2690,16 @@ class FramePacingP0_2AndP1_2Tests(unittest.TestCase):
             scan_calls.append(pads)
             owned = getattr(daemon._op_lock, "_is_owned", None)
             if owned is not None:
-                self.assertTrue(owned(), "应用扫描结果必须在 _op_lock 内")
+                self.assertFalse(owned(), "设备打开、清理必须在 _op_lock 外")
             return []
+
+        apply = daemon._apply_probe_locked
+
+        def checked_apply(devices):
+            apply_locked.append(daemon._op_lock._is_owned())
+            return apply(devices)
+
+        daemon._apply_probe_locked = checked_apply
 
         def fake_status():
             status_calls.append(True)
@@ -2699,6 +2713,7 @@ class FramePacingP0_2AndP1_2Tests(unittest.TestCase):
 
         self.assertEqual(len(enum_calls), 1)
         self.assertEqual(scan_calls, [[{"path": "fake"}]])
+        self.assertEqual(apply_locked, [True])
         self.assertEqual(len(status_calls), 1)
         self.assertFalse(daemon._bg_monitor_active)
 
@@ -2871,11 +2886,10 @@ class FrameDeltaAndLookQuantizationTests(unittest.TestCase):
 
     # ---------- P2 ----------
     @staticmethod
-    def _series(deltas, *, phase0=0.0):
+    def _series(deltas):
         from gamepad.sink import LOOK_SPEED
         dt = 1 / 120
         sink = InputSink()
-        sink._dither_phase = phase0
         events = []
         frame = [0]
         sink._move = lambda dx, dy: events.append((frame[0], dx, dy))
@@ -2894,19 +2908,21 @@ class FrameDeltaAndLookQuantizationTests(unittest.TestCase):
         n = 1200
         _, events = self._series([0.3] * n)
         total = sum(dx for _, dx, _ in events)
-        self.assertAlmostEqual(total, n * 0.3, delta=2.0)
+        self.assertAlmostEqual(total, n * 0.3, delta=1.0)
 
-    def test_p2_dither_breaks_regular_staircase(self):
+    def test_p2_residual_accumulator_has_tight_deterministic_cadence(self):
         _, events = self._series([0.3] * 1200)
         idx = [i for i, _, _ in events]
         gaps = [b - a for a, b in zip(idx, idx[1:])]
-        # 旧 int() 逻辑只有 {3, 4} 两种固定间隔；抖动后间隔被打散。
-        self.assertGreaterEqual(len(set(gaps)), 3)
-        self.assertEqual(min(gaps), 1)
+        # 确定性四舍五入 + 余量累加器：0.3 px/帧 严格在 3/4 帧间交替输出，
+        # 不再由主动时间抖动注入 1 帧/5 帧的高方差阶跃。
+        self.assertEqual(set(gaps), {3, 4})
+        self.assertEqual({dx for _, dx, _ in events}, {1})
 
     def test_p2_no_drift_after_release(self):
-        _, events = self._series([0.3] * 5 + [0.0] * 30)
+        sink, events = self._series([0.3] * 5 + [0.0] * 30)
         self.assertEqual([e for e in events if e[0] >= 5], [])
+        self.assertEqual((sink._carry_x, sink._carry_y), (0.0, 0.0))
 
     def test_p2_direction_flip_responds_on_first_frame(self):
         from gamepad.sink import LOOK_SPEED
@@ -2933,58 +2949,55 @@ class FrameDeltaAndLookQuantizationTests(unittest.TestCase):
         self.assertEqual(sum(dx for _, dx, _ in events), 250)
         self.assertEqual(set(dx for _, dx, _ in events), {12, 13})
 
-    def test_p2_is_deterministic_without_random(self):
+    def test_p2_is_deterministic_without_random_or_dither(self):
         _, a = self._series([0.37] * 200)
         _, b = self._series([0.37] * 200)
         self.assertEqual(a, b)
         src = (ROOT / "gamepad" / "sink.py").read_text(encoding="utf-8")
-        self.assertIn("_DITHER_STEP", src)
+        self.assertNotIn("_DITHER_STEP", src)
+        self.assertNotIn("_dither_phase", src)
         self.assertNotIn("import random", src)
         self.assertNotIn("random.random", src)
 
     def test_p2_quantize_axis_boundaries(self):
         from gamepad.sink import _quantize_axis
-        self.assertEqual(_quantize_axis(0.0, 1.0, 0.5), 0)
-        self.assertEqual(_quantize_axis(0.4, 1.0, 0.5), 0)
-        self.assertEqual(_quantize_axis(0.5, 1.0, 0.5), 1)
-        self.assertEqual(_quantize_axis(1.4, 1.0, 0.5), 1)
+        self.assertEqual(_quantize_axis(0.0, 1.0), 0)
+        self.assertEqual(_quantize_axis(0.4, 1.0), 0)
+        self.assertEqual(_quantize_axis(0.6, 1.0), 1)
+        self.assertEqual(_quantize_axis(1.4, 1.0), 1)
+        self.assertEqual(_quantize_axis(0.9, 0.0), 0)
         # 与输入方向异号时不产生反向脉冲
-        self.assertEqual(_quantize_axis(-0.4, 1.0, 0.5), 0)
+        self.assertEqual(_quantize_axis(-0.6, 1.0), 0)
         # 同向负位移正常发送
-        self.assertEqual(_quantize_axis(-0.9, -1.0, 0.5), -1)
+        self.assertEqual(_quantize_axis(-0.9, -1.0), -1)
 
-    def test_p2_xy_use_independent_dither_phases(self):
+    def test_p2_xy_accumulate_residuals_independently(self):
         from gamepad.sink import LOOK_SPEED
-        src = (ROOT / "gamepad" / "sink.py").read_text(encoding="utf-8")
-        self.assertIn("(self._dither_phase + 0.5) % 1.0", src)
         dt = 1 / 120
         sink = InputSink()
         events = []
-        frame = [0]
-        sink._move = lambda dx, dy: events.append((frame[0], dx, dy))
+        sink._move = lambda dx, dy: events.append((dx, dy))
         t = 1.0
         for _ in range(200):
             sink.apply_actions(
                 move_x=0, move_y=0,
-                look_x=0.3 / (LOOK_SPEED * dt), look_y=0.3 / (LOOK_SPEED * dt),
+                look_x=0.3 / (LOOK_SPEED * dt), look_y=0.7 / (LOOK_SPEED * dt),
                 held_actions=frozenset(), tapped_actions=frozenset(),
                 allow_any_window=True, now=t, dt=dt,
             )
             t += dt
-            frame[0] += 1
-        only_one_axis = [e for e in events if bool(e[1]) != bool(e[2])]
-        self.assertTrue(only_one_axis)
+        self.assertAlmostEqual(sum(dx for dx, _ in events), 60, delta=1)
+        self.assertAlmostEqual(sum(dy for _, dy in events), -140, delta=1)
+        self.assertTrue(any(bool(dx) != bool(dy) for dx, dy in events))
 
-    def test_p2_release_all_resets_dither_state(self):
+    def test_p2_release_all_resets_residual_state(self):
         sink = InputSink()
         sink._move = lambda dx, dy: None
-        sink._dither_phase = 0.42
         sink._last_delta_x = 1.0
         sink._last_delta_y = -1.0
         sink._carry_x = 0.7
         sink._carry_y = -0.3
         sink.release_all()
-        self.assertEqual(sink._dither_phase, 0.0)
         self.assertEqual(sink._last_delta_x, 0.0)
         self.assertEqual(sink._last_delta_y, 0.0)
         self.assertEqual((sink._carry_x, sink._carry_y), (0.0, 0.0))
@@ -3055,7 +3068,7 @@ class SupplementSevenActionsTests(unittest.TestCase):
         self.assertIn("map", f2b.tapped_actions)
         self.assertNotIn("emote", f2b.held_actions)
 
-    def test_short_b_clicks_scene_button_long_b_opens_phone(self):
+    def test_short_b_opens_phone_long_b_clicks_scene_button(self):
         from gamepad.bindings import LONG_PRESS_SECONDS
         # v4 默认：短按 B = Esc(close_ui)，长按 B = 场景按钮(context_exit)，phone 留作独立可绑定动作。
         self.assertEqual(DEFAULT_BINDINGS["close_ui"], "east")
@@ -3065,11 +3078,12 @@ class SupplementSevenActionsTests(unittest.TestCase):
         self.assertEqual(ACTIONS_BY_ID["context_exit"].mode, "long")
 
         short = ChordResolver()
-        short.step(frozenset({Button.EAST}), DEFAULT_BINDINGS, now=0.0)
+        pressed = short.step(frozenset({Button.EAST}), DEFAULT_BINDINGS, now=0.0)
+        self.assertFalse(pressed.tapped_actions)
         f_short = short.step(frozenset(), DEFAULT_BINDINGS, now=0.1)
-        self.assertIn("close_ui", f_short.tapped_actions)
-        self.assertNotIn("context_exit", f_short.held_actions)
         self.assertNotIn("context_exit", f_short.tapped_actions)
+        self.assertNotIn("close_ui", f_short.held_actions)
+        self.assertIn("close_ui", f_short.tapped_actions)
 
         long_press = ChordResolver()
         long_press.step(frozenset({Button.EAST}), DEFAULT_BINDINGS, now=0.0)
@@ -3079,6 +3093,16 @@ class SupplementSevenActionsTests(unittest.TestCase):
         )
         self.assertIn("context_exit", f_long.held_actions)
         self.assertNotIn("close_ui", f_long.tapped_actions)
+        released = long_press.step(frozenset(), DEFAULT_BINDINGS, now=0.6)
+        self.assertFalse(released.tapped_actions)
+
+    def test_custom_non_b_exit_keys_keep_previous_timing(self):
+        bindings = {"close_ui": "start", "context_exit": "back"}
+        resolver = ChordResolver()
+        first = resolver.step(frozenset({Button.START, Button.BACK}), bindings, now=0.0)
+        self.assertEqual(first.tapped_actions, {"close_ui"})
+        later = resolver.step(frozenset({Button.START, Button.BACK}), bindings, now=0.5)
+        self.assertEqual(later.held_actions, {"context_exit"})
 
     def test_context_button_click_targets_game_window(self):
         from gamepad import sink as sm
@@ -3137,6 +3161,12 @@ class SupplementSevenActionsTests(unittest.TestCase):
         self.assertIn("water_crop", f3.tapped_actions)
         self.assertNotIn("close_ui", f3.tapped_actions)
         self.assertNotIn("phone", f3.tapped_actions)
+        self.assertNotIn("context_exit", f3.tapped_actions)
+        resolver = ChordResolver()
+        resolver.step(frozenset({Button.L1, Button.EAST}), DEFAULT_BINDINGS, now=0.)
+        held = resolver.step(frozenset({Button.EAST}), DEFAULT_BINDINGS, now=0.5)
+        self.assertNotIn("context_exit", held.held_actions)
+        self.assertNotIn("close_ui", resolver.step(frozenset(), DEFAULT_BINDINGS, now=0.6).tapped_actions)
 
     def test_rb_x_opens_bag_without_leaking_planting_star_sea(self):
         # 精准种植底部背包=游戏 E；X 单键在 LB+X 挖土时被占用，
@@ -4368,6 +4398,9 @@ class HidTimeoutAndReleaseTests(unittest.TestCase):
             daemon.step(0.01)
             daemon.manager.read.return_value = Reading(connected=True, pressed=north)
             daemon.step(0.01)
+            self.assertNotIn("planet_build", daemon.sink.apply_actions.call_args.kwargs["tapped_actions"])
+            clock.return_value = 30.09  # LB+Y while-held grace (85ms) expired
+            daemon.step(0.01)
             out = daemon.sink.apply_actions.call_args.kwargs
             self.assertIn("planet_build", out["tapped_actions"])
 
@@ -4390,7 +4423,7 @@ class HidTimeoutAndReleaseTests(unittest.TestCase):
                 connected=True, pressed=frozenset({Button.EAST})
             )
             daemon.step(0.01)
-            # 短按 B 在松开帧触发 close_ui(Esc)。
+            # 短按 B 在松开帧触发 Esc。
             daemon.manager.read.return_value = Reading(connected=True)
             daemon.step(0.01)
             out = daemon.sink.apply_actions.call_args.kwargs
@@ -4493,7 +4526,6 @@ class HidTimeoutAndReleaseTests(unittest.TestCase):
         sink = sm.InputSink()
         bounds = (100, 50, 1020, 650)
         sink._context_click_target = (bounds, 670, 70)
-        sink._left_clicks_pending = 1
         sink._mouse_button = mock.Mock(return_value=True)
         # 光标被挪走：取消，不发送左键按下。
         with mock.patch.object(sm, "foreground_game_client", return_value=bounds), \

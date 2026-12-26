@@ -134,24 +134,30 @@ class NativeControlTests(unittest.TestCase):
 
     def test_pcm_and_hid_peak_have_same_trims(self):
         c, s = self.cfg, self.signal
+        c["ambient"] = True
+        self.assertEqual(self.mixer.render(c, .9, False, True).right, 0)
+        # Measure channel trims on the same sample of an allowed action.
+        self.assertTrue(self.mixer.play(c, c["effects"]["TreeChop"], 1, {}))
         base = self.mixer.render(c, 1, False, True)
         self.assertGreater(base.right, 0)
         c["outputs"]["right"]["gain"] = .25
         c["outputs"]["left"]["enabled"] = False
+        self.mixer.voices[0].position = 0
         hid = self.mixer.render(c, 1.01, False, True)
         self.assertEqual(hid.left, 0)
         self.assertAlmostEqual(hid.right, base.right * .25)
+        self.mixer.voices[0].position = 0
         hd = self.mixer.render(c, 1.02, True, True)
         self.assertEqual((hd.left, hd.right), (0, 0))
         self.assertFalse(any(s.block[::2]))
-        self.assertAlmostEqual(max(s.block[1::2]), hid.right)
+        self.assertAlmostEqual(max(map(abs, s.block[1::2])), hid.right)
         c["grips"] = False
         self.mixer.render(c, 1.03, True, True)
         self.assertFalse(any(s.block))
 
     def test_step_mute_covers_accent_decay_and_stick_but_keeps_chop(self):
         c, s = self.cfg, self.signal
-        step = c["effects"]["Footstep"]
+        step = c["effects"]["Walk"]
         for mode in ("audio", "mixed"):
             c["mode"] = mode
             step["enabled"] = False
@@ -159,8 +165,9 @@ class NativeControlTests(unittest.TestCase):
                 s.metrics[67] = accent
                 self.mixer.render(c, 1, True, True, moving=moving)
                 self.assertFalse(any(s.block))
-            self.mixer.render(c, 1, True, True)
-            self.assertGreater(max(s.peak), 0)
+        c["ambient"] = True  # legacy flags cannot enable ambient
+        self.mixer.render(c, 1, True, True)
+        self.assertEqual(max(s.peak), 0)
         self.assertTrue(self.mixer.play(c, c["effects"]["TreeChop"], 1, {}))
         self.mixer.render(c, 1, True, True, moving=True)
         self.assertGreater(max(s.peak), 0)
@@ -168,13 +175,20 @@ class NativeControlTests(unittest.TestCase):
     def test_step_level_and_track_mute(self):
         c, s = self.cfg, self.signal
         s.metrics[67] = 1
-        full = self.mixer.render(c, 1, False, True)
-        c["effects"]["Footstep"]["gain"] = .5
-        reduced = self.mixer.render(c, 1.01, False, True)
+        s.step[:] = [.4] * len(s.step)  # split DSP keeps the accent in its own buffer
+        def play_step(t):
+            self.assertTrue(self.mixer.play(c, c["effects"]["Walk"], t, {}))
+            return self.mixer.render(c, t, False, True, moving=True, gait=2)
+        full = play_step(1)
+        self.mixer.clear()
+        c["effects"]["Walk"]["gain"] = .5
+        reduced = play_step(1)  # identical pulse phase and noise seed
         self.assertGreater(reduced.left, 0)
+        import math
         self.assertLess(reduced.left, full.left)
+        self.assertAlmostEqual(math.atanh(reduced.left / .45), math.atanh(full.left / .45) / 2, places=5)
         c["tracks"]["Movement"]["enabled"] = False
-        self.mixer.render(c, 1.02, True, True)
+        self.mixer.render(c, 1.01, True, True, moving=True, gait=2)
         self.assertFalse(any(s.block))
 
     def test_muted_event_suppresses_audio_without_blocking_detection(self):

@@ -196,17 +196,17 @@ class FeedbackStabilityTests(unittest.TestCase):
         self.addCleanup(audio.close)
         sig = Signal(audio.lib)
         cfg = defaults()
-        cfg.update(triggers=True, gain=.96)
+        cfg.update(triggers=True, gain=.96, ambient=True)
         cfg["tracks"]["Trigger"]["gain"] = 1.
         cfg["r2"].update(mode="vibration", force=4, start=1, end=9)
         m = Mixer(sig)
 
-        # Continuous background rumble for > 6 s triggers background cooldown
+        # Legacy background is silent from the first frame and never consumes the guard.
         sig.background[:] = [.4] * len(sig.background)
-        self.assertGreater(m.render(cfg, 1.0, False, True).left, 0)
+        self.assertEqual(m.render(cfg, 1.0, False, True).left, 0)
         muted = m.render(cfg, 7.01, False, True)
         self.assertEqual((muted.left, muted.right), (0, 0))
-        self.assertEqual(m.bg_limit_hits, 1)
+        self.assertEqual(m.bg_limit_hits, 0)
         self.assertEqual(m.voice_limit_hits, 0)
 
         # Inside the 1 s background cooldown (t=7.30), background alone stays muted...
@@ -228,9 +228,9 @@ class FeedbackStabilityTests(unittest.TestCase):
             if want_r2:
                 self.assertNotEqual(out.r2, OFF, f"{key} R2 trigger was wrongly silenced during bg cooldown")
 
-        # After cooldown ends (t >= 8.05), background resumes automatically
+        # Even after unrelated actions end the old bed cannot resume.
         m.voices.clear()
-        self.assertGreater(m.render(cfg, 8.10, False, True).left, 0)
+        self.assertEqual(m.render(cfg, 8.10, False, True).left, 0)
 
     def test_runaway_continuous_voice_still_protected_by_6s_safety_cut(self) -> None:
         cfg = defaults()

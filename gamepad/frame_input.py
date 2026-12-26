@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
@@ -117,6 +118,154 @@ class ClickSuppressor:
                 self._pending.pop(0)
             self._pending.append(now)
         return result
+
+
+@dataclass
+class _Press:
+    down: float
+    up: float | None = None
+    ready: float | None = None
+    sent: float | None = None
+    moved_during: bool = False
+
+
+class DeferredHolds:
+    """Keep both edges and relative ordering of gameplay holds while checking dialogue."""
+
+    def __init__(self):
+        self.queues: dict[str, list[_Press]] = {}
+        self._last_release: dict[str, tuple[float, float]] = {}
+        self._group_last_release: tuple[float, float] | None = None
+
+    def clear(self):
+        self.queues.clear()
+        self._last_release.clear()
+        self._group_last_release = None
+
+    @staticmethod
+    def _window_end(prior: tuple[float, float]) -> float:
+        phys_up, sent_up = prior
+        debt = max(0.0, sent_up - phys_up)
+        return sent_up + 2.0 * debt
+
+    @staticmethod
+    def _min_ready_for(down: float, prior: tuple[float, float]) -> float:
+        """Monotonic catch-up schedule preserving release gaps without time inversions.
+
+        - While ``down <= sent_up`` (pressed before the delayed release finished),
+          keep the full physical gap ``down - phys_up``.
+        - For ``sent_up < down < sent_up + 2 * debt``, advance at 0.5x slope so a
+          later physical press never executes earlier than an earlier one and
+          smoothly catches back up to real time with zero residual delay at
+          ``sent_up + 2 * debt``.
+        """
+        phys_up, sent_up = prior
+        debt = sent_up - phys_up
+        if debt <= 1e-9:
+            return down
+        if down <= sent_up + 1e-9:
+            return down + debt
+        if down < sent_up + 2.0 * debt:
+            return (sent_up + debt) + 0.5 * (down - sent_up)
+        return down
+
+    def _prune_releases(self, now: float) -> None:
+        for action, prior in list(self._last_release.items()):
+            if now >= self._window_end(prior) - 1e-9:
+                del self._last_release[action]
+        if self._group_last_release is not None and now >= self._window_end(self._group_last_release) - 1e-9:
+            self._group_last_release = None
+
+    def has_active_window(self, now: float) -> bool:
+        """True while delayed holds are playing or within their monotonic tail window."""
+        if self.queues:
+            return True
+        self._prune_releases(now)
+        return self._group_last_release is not None or bool(self._last_release)
+
+    def has_live_playback(self) -> bool:
+        return any(p.sent is not None for q in self.queues.values() for p in q)
+
+    def tool_timing(self, now):
+        queue = self.queues.get("use_tool")
+        if not queue or queue[0].sent is None:
+            return None
+        press = queue[0]
+        return now - press.down, None if press.up is None else now - press.up
+
+    def step(self, now, held, capture, waiting, *, moving: bool = False):
+        self._prune_releases(now)
+        for action in capture:
+            self.queues.setdefault(action, [])
+        for action, queue in list(self.queues.items()):
+            down = action in held
+            held.discard(action)
+            if down and (not queue or queue[-1].up is not None):
+                if len(queue) < 32:
+                    queue.append(_Press(now, moved_during=moving))
+            elif down and queue and queue[-1].up is None:
+                if moving:
+                    queue[-1].moved_during = True
+            elif not down and queue and queue[-1].up is None:
+                queue[-1].up = now
+
+            if not queue:
+                del self.queues[action]
+
+        if not waiting:
+            # Give every edge in the unresolved group ONE unified time origin.
+            # Preserve both same-action gaps (even after a queue empties) and
+            # cross-action separation (e.g. A released before RT).
+            pending = [p for q in self.queues.values() for p in q if p.ready is None]
+            if pending:
+                shift = max(0.0, now - min(p.down for p in pending))
+                for queue in self.queues.values():
+                    for press in queue:
+                        if press.ready is not None:
+                            eff_shift = (press.sent - press.down) if press.sent is not None else (press.ready - press.down)
+                            shift = max(shift, eff_shift)
+                for action, queue in self.queues.items():
+                    action_prior = self._last_release.get(action)
+                    for press in queue:
+                        if press.ready is not None:
+                            continue
+                        for prior in (action_prior, self._group_last_release):
+                            if prior is not None:
+                                target = self._min_ready_for(press.down, prior)
+                                shift = max(shift, target - press.down)
+                for press in pending:
+                    press.ready = press.down + shift
+
+        for action, queue in list(self.queues.items()):
+            # Avoid re-triggering an already-released stationary A press on top
+            # of newly started movement (which cannot be delayed).
+            if not waiting and moving and action in ("interact", "vault"):
+                while queue and queue[0].up is not None and not queue[0].moved_during:
+                    stale = queue.pop(0)
+                    if stale.sent is not None:
+                        self._last_release[action] = (stale.up, now)
+                        if self._group_last_release is None or now >= self._group_last_release[1]:
+                            self._group_last_release = (stale.up, now)
+                if not queue:
+                    del self.queues[action]
+                    continue
+            press = queue[0]
+            if press.ready is None or press.ready > now + 1e-7:
+                continue
+            if press.sent is None:
+                press.sent = now
+            elif press.up is not None and now - press.sent + 1e-7 >= press.up - press.down:
+                queue.pop(0)
+                self._last_release[action] = (press.up, now)
+                if self._group_last_release is None or now >= self._group_last_release[1]:
+                    self._group_last_release = (press.up, now)
+                if queue and queue[0].ready is not None:
+                    queue[0].ready = max(queue[0].ready, now + queue[0].down - press.up)
+                if not queue:
+                    del self.queues[action]
+                # Even adjacent taps need a full release frame.
+                continue
+            held.add(action)
 
 
 class FrameInput(TypedDict):

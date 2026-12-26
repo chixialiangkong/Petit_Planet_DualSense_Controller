@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from gamepad import __version__
 from gamepad.daemon import Daemon, Hub
 from gamepad.devices import Device, GamepadManager, XINPUT_VIBRATION, XInputBackend, XInputFeedbackAdapter
 from gamepad.feedback_audio import Block, F, PCM, checked, is_loopback_unsupported_error, windows_audio_capabilities
@@ -47,6 +48,7 @@ class _FakeKernel32:
 
     def WriteFile(self, _handle, buf, length, _written, _ov):
         self.writes.append(bytes(buf.raw[:length]))
+        _written._obj.value = length
         return 1
 
 
@@ -275,8 +277,8 @@ class V202ActionSwitchAndChannelTests(unittest.TestCase):
         cfg = defaults()
         from gamepad.feedback_config import action_gain
 
-        # Scenario 6: Disable Footstep only -> moving produces no footsteps, jump still fires.
-        cfg["effects"]["Footstep"]["enabled"] = False
+        # Scenario 6: Disable Walk only -> moving produces no footsteps, jump still fires.
+        cfg["effects"]["Walk"]["enabled"] = False
         ev = fb.step(1.0, frozenset(), True, 0.8, False, False, cfg, action_gain)
         ev += fb.step(1.2, frozenset(), True, 0.8, False, False, cfg, action_gain)
         self.assertEqual(ev, [])
@@ -285,13 +287,14 @@ class V202ActionSwitchAndChannelTests(unittest.TestCase):
 
         # Scenario 7: Disable Jump master -> JumpTakeoff muted, footsteps work when re-enabled.
         fb.reset()
-        cfg["effects"]["Footstep"]["enabled"] = True
+        cfg["effects"]["Walk"]["enabled"] = True
+        cfg["effects"]["Footstep"]["enabled"] = False
         cfg["jump"] = False
         ev_no_jump = fb.step(2.0, frozenset({"vault"}), False, 0.0, False, False, cfg, action_gain)
         self.assertEqual(ev_no_jump, [])
         fb.step(2.2, frozenset(), True, 0.8, False, False, cfg, action_gain)
         ev_step = fb.step(2.35, frozenset(), True, 0.8, False, False, cfg, action_gain)
-        self.assertEqual([e["id"] for e in ev_step], ["Footstep"])
+        self.assertEqual([e["id"] for e in ev_step], ["Walk"])
 
     def test_08_09_grips_off_triggers_on_and_vice_versa(self) -> None:
         cfg = defaults()
@@ -568,9 +571,9 @@ class V202GameplayAndEnduranceTests(unittest.TestCase):
             for i in range(650):
                 t = 100.0 + i * 0.10
                 svc.latest = (t, reader, 1234, True)
-                svc.frames.append((t, svc.epoch, frozenset({"sprint"}), True, False, False, 1.0))
+                svc.frames.append((t, svc.epoch, frozenset({"sprint"} if i == 0 else ()), True, False, False, 1.0))
                 svc._tick(t + 0.005)
-                if "Footstep" in svc.status["voices"]:
+                if "Run" in svc.status["voices"]:
                     steps_fired += 1
             self.assertGreater(steps_fired, 150)
             self.assertEqual(svc.mixer.voice_limit_hits, 0)
@@ -678,7 +681,7 @@ class V202GameplayAndEnduranceTests(unittest.TestCase):
             # Privacy check: report must NEVER leak local temp paths, endpoint IDs, or serials!
             self.assertNotIn(tmp, diag["reportText"])
             self.assertNotIn("fake-ep", diag["reportText"])
-            self.assertIn("PetitPad V2.0.2", diag["reportText"])
+            self.assertIn(f"PetitPad V{__version__}", diag["reportText"])
 
             # Verify DS4 reports have valid lengths and headers
             self.assertEqual(len(build_ds4_usb_report(0.5, 0.5)), 32)

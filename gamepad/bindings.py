@@ -34,8 +34,7 @@ DEFAULT_STORE_PATH = persistent_path("bindings.json")
 # 键位存档格式版本：
 # v2 起 B 键拆成短按/长按两用；
 # v3 补清旧版 v2 存档中残留的三重重叠；
-# v4 反转 B 键为更符合手柄直觉且防误挥工具的语义：短按 B = Esc（关闭界面/返回/手机），
-# 长按 B = 右上角场景按钮（星海回家/拜访离开），phone 留空作为独立可绑定 Esc。
+# v4 将独立 phone 从默认 B 键移除。触发时长由动作表决定，存档只记录键位。
 BINDINGS_SCHEMA_VERSION = 4
 
 # 长按判定阈值（秒）：同一物理键上「短按 tap」与「长按 long」的分界。
@@ -58,6 +57,13 @@ class ActionSpec:
     mode: str           # "hold"（按住生效） | "tap"（点按触发） | "long"（长按阈值后持续生效）
     default_chord: str  # 默认手柄触发，如 "r2"、"l1+dpad_up"
 
+    rebound_mode: str | None = None  # 单独改绑到其他键时保留原来的触发时长
+
+    def binding_mode(self, mod: Button | None, key: Button) -> str:
+        if self.rebound_mode and (mod is not None or key.value != self.default_chord):
+            return self.rebound_mode
+        return self.mode
+
     def as_dict(self) -> dict:
         return {
             "id": self.id,
@@ -67,6 +73,7 @@ class ActionSpec:
             "key_label": self.key_label,
             "mode": self.mode,
             "default_chord": self.default_chord,
+            **({"rebound_mode": self.rebound_mode} if self.rebound_mode else {}),
         }
 
 
@@ -83,12 +90,9 @@ ACTION_CATALOG: tuple[ActionSpec, ...] = (
     ActionSpec("confirm_click", "确认点击", "core", "mouse_left", "鼠标左键", "tap", "south"),
     # 跳跃/翻越归到 A 键：与交互(F)、确认点击(鼠标左键) 同键。
     ActionSpec("vault", "翻越 / 跳跃", "core", "SPACE", "Space", "hold", "south"),
-    # B(○) 长短按两用（v4）：
-    # - 短按松开 = Esc（关闭当前界面 / 取消 / 呼出手机 / 退出建造），绝不发鼠标左键、绝不误挥工具；
-    # - 长按（≥0.35s）= 单次点击右上角场景按钮（星海=回家、拜访星球=离开）。
-    # phone 保留为独立可绑定 Esc 动作，默认不与 B 重叠。
+    # B/○ 短按松开发一次 Esc，长按点击场景按钮。独立 phone 默认留空。
     ActionSpec("close_ui", "关闭当前界面 / 返回 / 手机", "core", "ESC", "Esc", "tap", "east"),
-    ActionSpec("context_exit", "场景按钮（长按 B）", "core", "CONTEXT_BUTTON", "右上角按钮", "long", "east"),
+    ActionSpec("context_exit", "场景按钮", "core", "CONTEXT_BUTTON", "右上角按钮", "long", "east"),
     # 慢走按住 RB(R1)：RB 一键三态 —— 短按松开=星海唤舟(F3)、按住超过
     # LONG_PRESS_SECONDS=慢走(LCTRL)、RB+十字键=滚轮。复用与「十字键↑ 短按地图 /
     # 长按表情」相同的短按/长按两用机制：慢走为 long、F3 为 tap，组合键触发时
@@ -216,7 +220,7 @@ DEFAULT_BUILD_OVERRIDES: dict[str, str] = {
     "water_crop": "",
     # RB 单键点按与切工具组共用同键：F3 让位，避免同帧触发两个 tap。
     "star_sea": "",
-    # 建造中屏蔽短按 B 的场景按钮，防止误触「回家 / 离开」；长按 B 仍可开手机。
+    # 建造中屏蔽长按 B 的场景按钮，防止误触「回家 / 离开」；短按 B 仍可返回。
     "context_exit": "",
     # 慢走与 RB 共用同键让位，避免长按 RB 触发慢走。
     "slow_walk": "",
@@ -265,7 +269,7 @@ def normalize_chord(chord: str) -> str:
 
 
 def migrate_legacy_bindings(raw: dict) -> dict:
-    """把 v1/v2/v3 键位存档平滑迁到 v4 语义（短按 B=Esc，长按 B=场景按钮，保留所有自定义改键）。
+    """把 v1/v2/v3 键位存档平滑迁到 v4，保留用户自定义改键。
 
     仅识别旧版默认 B 键签名：
     - v1 默认：close_ui=east, phone=east, context_exit 为空或 east
@@ -388,11 +392,39 @@ class BindingStore:
         if not self.path or not self.path.is_file():
             return
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            original_bytes = self.path.read_bytes()
+            raw = json.loads(original_bytes.decode("utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
             return
         if not isinstance(raw, dict):
             return
+        try:
+            raw_schema = int(raw.get("schema", 1) or 1)
+        except (TypeError, ValueError):
+            raw_schema = 1
+        if raw_schema < BINDINGS_SCHEMA_VERSION:
+            backup_path = self.path.with_name(f"{self.path.stem}.before-v{BINDINGS_SCHEMA_VERSION}{self.path.suffix}")
+            if not backup_path.exists():
+                try:
+                    tmp_bak: str | None = None
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        dir=self.path.parent,
+                        prefix=f".{backup_path.name}.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as fh:
+                        tmp_bak = fh.name
+                        fh.write(original_bytes)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp_bak, backup_path)
+                except OSError:
+                    if tmp_bak is not None:
+                        try:
+                            os.unlink(tmp_bak)
+                        except OSError:
+                            pass
         raw = migrate_legacy_bindings(raw)
         raw_bindings = raw.get("bindings")
         if isinstance(raw_bindings, dict):
@@ -624,7 +656,7 @@ class ChordResolver:
             self._pressed_at.pop(btn, None)
 
         chords: list[tuple[str, Button, Button]] = []
-        singles: list[tuple[str, Button]] = []
+        singles: list[tuple[str, Button, str]] = []
         modifiers: set[Button] = set()
 
         for action_id, raw_chord in bindings.items():
@@ -635,12 +667,11 @@ class ChordResolver:
                     chords.append((action_id, mod, key))
                     modifiers.add(mod)
                 else:
-                    singles.append((action_id, key))
+                    singles.append((action_id, key, ACTIONS_BY_ID[action_id].binding_mode(mod, key)))
 
         # 与 long 动作共用同一物理键的 tap 动作，改到「短按松开」时才触发。
         long_keys: set[Button] = {
-            key for action_id, key in singles
-            if ACTIONS_BY_ID[action_id].mode == "long"
+            key for _, key, mode in singles if mode == "long"
         }
 
         held_actions: set[str] = set()
@@ -654,7 +685,7 @@ class ChordResolver:
         # 补一次点按；绝不在刚按下的第一帧就错误触发点按或长按。
         chord_down_now: set[tuple[str, Button, Button]] = set()
         for action_id, mod, key in chords:
-            spec = ACTIONS_BY_ID[action_id]
+            mode = ACTIONS_BY_ID[action_id].binding_mode(mod, key)
             ck = (action_id, mod, key)
             both_down = (mod in pressed) and (key in pressed)
             # 精准种植：LB+X 挖土；若同时按住 RB，X 归 RB+X 背包(E)，
@@ -671,9 +702,9 @@ class ChordResolver:
                     self._chord_started_at[ck] = ts
                     self._chord_long_done.discard(ck)
                 started = self._chord_started_at[ck]
-                if spec.mode == "hold":
+                if mode == "hold":
                     held_actions.add(action_id)
-                elif spec.mode == "long":
+                elif mode == "long":
                     if ts - started >= LONG_PRESS_SECONDS:
                         held_actions.add(action_id)
                         self._chord_long_done.add(ck)
@@ -685,7 +716,7 @@ class ChordResolver:
                 # 组合已释放：long 组合若曾成立但未达长按阈值，按短按补一次点按。
                 if ck in self._chord_started_at:
                     if (
-                        spec.mode == "long"
+                        mode == "long"
                         and ck not in self._chord_long_done
                         and any(m in just_released for m in (mod, key))
                     ):
@@ -698,10 +729,9 @@ class ChordResolver:
         self._active_chords = next_active_chords
 
         # 2) 再处理单键绑定
-        for action_id, key in singles:
-            spec = ACTIONS_BY_ID[action_id]
+        for action_id, key, mode in singles:
 
-            if spec.mode == "long":
+            if mode == "long":
                 # 长按达到阈值后作为 hold 持续生效，直到松开；期间该键若被用作
                 # 组合键修饰键（如 RB+十字键滚轮）则让位给组合键，不触发长按。
                 started = self._pressed_at.get(key)
@@ -716,7 +746,7 @@ class ChordResolver:
                     self._long_active.add(key)
                 continue
 
-            if spec.mode == "tap" and key in long_keys:
+            if mode == "tap" and key in long_keys:
                 # 短按松开且本次按住期间未触发过长按 / 未被组合键消费 / 未在按下帧已触发，才补发 tap。
                 if (
                     key in just_released
@@ -730,7 +760,7 @@ class ChordResolver:
                 continue
 
             if key in modifiers:
-                if spec.mode == "hold":
+                if mode == "hold":
                     # 按住动作绝不转为松手点按；未参与组合键时按住期间保持 held
                     if key in pressed and key not in self._modifier_used:
                         held_actions.add(action_id)
@@ -743,7 +773,7 @@ class ChordResolver:
             if key in self._consumed_keys:
                 continue
 
-            if spec.mode == "hold":
+            if mode == "hold":
                 if key in pressed:
                     held_actions.add(action_id)
             else:

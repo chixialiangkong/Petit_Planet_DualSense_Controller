@@ -7,14 +7,15 @@ import time
 import wave
 import zipfile
 
-from .feedback_config import atomic
+from .feedback_config import GAIT_EFFECT, MOVEMENT_EFFECTS, atomic, next_gait
 
 CONTEXT = {
+    **{key: {"moving"} for key in MOVEMENT_EFFECTS},
     "Footstep": {"moving"}, "JumpTakeoff": {"vault"}, "Landing": {"vault"}, "ItemPickup": {"interact"},
     "TreeChop": {"use_tool"}, "MiningHit": {"use_tool"}, "Watering": {"water_crop"},
     "Planting": {"sow_seed"}, "BuildingPlace": {"building"}, "BuildingRemove": {"building"},
-    "FishingBite": {"use_tool"}, "FishingPull": {"use_tool"}, "WaterSplash": {"moving", "use_tool"},
-    "Rain": {"ambient"}, "UIConfirm": {"menu"}, "UIError": {"menu"},
+    "FishingBite": {"use_tool"}, "FishingPull": {"use_tool"},
+    "UIConfirm": {"menu"}, "UIError": {"menu"},
 }
 
 
@@ -155,45 +156,105 @@ class MiningHit:
 
 
 class Fishing:
-    """Recognize the cast, a delayed two-part bite cue, and the reel response."""
+    """Recognize the cast, a delayed two-part bite cue, and the reel response.
+
+    The state machine is resynchronizing rather than a fragile strict chain:
+    a missed cast cue, an audio drop-out or a short UI flicker must never make
+    every later fishing stage undetectable. Bite/reel still require real audio
+    or an explicit reel input; nothing is inferred from a timer.
+    """
 
     # Band edges in the native 512-point spectrum, at 48 kHz.
     BANDS = ((0, 6), (6, 12), (12, 16), (16, 32), (32, 64))
     BITE = normalized((.15, .85, .21, .28, .32))
     REEL = normalized((.12, .25, .33, .67, .55))
-    TIMEOUT = {"cast": .4, "wait": 60, "hooked": 2, "reel": .65}
+    TIMEOUT = {"cast": 1.2, "wait": 60, "hooked": 2, "reel": .65}
+    AIM_MIN = .18
 
     def __init__(self):
+        self.session = 0
+        self.reset_reason = ""
+        self.cast_recognized = False
+        self.bite_recognized = False
+        self.pull_recognized = False
         self.reset()
 
-    def reset(self):
+    def reset(self, reason=""):
+        self.reset_reason = reason or self.reset_reason
         self.enter("idle", 0)
+        self._cancel_since = None
+        self.reel_after_menu = False
+        self.resync_count = 0
+        self.evidence = "none"       # none / candidate / confirmed
+        self.cast_source = ""        # audio / vision / ""，只有明确证据才填写
+        self.evidence_reason = ""
+        self.cast_recognized = False
+        self.bite_recognized = False
+        self.pull_recognized = False
+
+    @property
+    def confirmed(self):
+        """Only an audio/vision/context confirmed session may block other actions."""
+        return self.evidence == "confirmed"
 
     def enter(self, phase, now):
         self.phase, self.since, self.first = phase, now, None
 
     def context(self, now, pressed, previous, cancel):
         if cancel:
-            self.reset()
-        elif pressed and not previous:
-            hooked = self.phase == "hooked" and now - self.since <= 2
+            self.reset("菜单 / 界面 / 场景退出，钓鱼结束")
+            return
+        if pressed and not previous:
+            hooked = self.confirmed and self.phase == "hooked" and now - self.since <= 2
+            if not hooked:
+                # 工具按下只能建立"疑似钓鱼"候选，绝不是抛竿成功的证据。
+                self.session += 1
+                self.cast_recognized = self.bite_recognized = self.pull_recognized = False
+                self.evidence = "candidate"
+                self.cast_source = ""
+                self.evidence_reason = "工具按下：疑似钓鱼"
             self.enter("reel" if hooked else "aim", now)
         elif previous and not pressed:
-            if self.phase == "aim" and now - self.since >= .25:
+            if self.phase == "reel":
+                # 提前收杆后重新同步，而不是丢弃整条识别链。
+                self.enter("wait", now)
+                self.reset_reason = "提前收杆，重新同步至等待咬钩"
+                if not self.confirmed:
+                    self.evidence = "candidate"
+            elif self.phase == "aim" and now - self.since >= self.AIM_MIN:
+                # 容忍不同手柄与连接延迟，但按键时长只生成候选抛竿状态。
                 self.enter("cast", now)
+                self.evidence = "candidate"
+                self.evidence_reason = "工具长按：等待抛竿音频或画面确认"
             else:
                 self.reset()
 
+    def _resync(self, phase, now, reason):
+        """Stage recovery keeps later stages detectable without confirming fishing."""
+        self.reset_reason = reason
+        self.evidence_reason = reason
+        if not self.confirmed:
+            self.evidence = "candidate"
+        self.enter("wait", now)
+
+    def expire(self, now):
+        phase = self.phase
+        if phase in self.TIMEOUT and now - self.since > self.TIMEOUT[phase]:
+            # cast / hooked / reel 超时进入重新同步；wait 超时表示本次钓鱼结束。
+            if phase == "wait":
+                self.reset("等待咬钩超时，本次钓鱼结束")
+            else:
+                self._resync(phase, now, "钓鱼阶段超时或未确认，重新同步至等待咬钩")
+            return True
+        return False
+
     def match(self, now, metrics):
         phase, age = self.phase, now - self.since
-        if phase in ("idle", "aim", "pull"):
-            return
-        if age > self.TIMEOUT[phase]:
-            self.reset()
+        if phase in ("idle", "aim", "pull") or self.expire(now):
             return
         rms, rise = metrics[0], metrics[2]
         if (phase == "hooked" or rms < .011 or (phase == "wait" and age < .7)
-                or (phase != "wait" and age < .06)):
+                or (phase != "wait" and age < (.03 if phase == "reel" and self.reel_after_menu else .06))):
             return
         bins = metrics[3:67]
         bands = normalized([math.sqrt(sum(x*x for x in bins[a:b])) for a, b in self.BANDS])
@@ -203,6 +264,10 @@ class Fishing:
             # A falling tool edge alone also occurs on axe swings and UI actions.
             if rms >= .015 and bands[4] < .20:
                 if self.first is not None and 0 < now - self.first <= .035 and bands[1] >= .76:
+                    self.cast_recognized = True
+                    self.evidence = "confirmed"
+                    self.cast_source = "audio"
+                    self.evidence_reason = "抛竿音频确认"
                     self.enter("wait", now)
                 elif rise > .003 and bands[1] >= .86:
                     self.first = now
@@ -212,6 +277,9 @@ class Fishing:
             if self.first is not None:
                 onset, score, attack = self.first
                 if .009 <= now - onset <= .085 and bands[4] > .55 and rms >= .012:
+                    self.bite_recognized = True
+                    self.evidence = "confirmed"
+                    self.evidence_reason = "咬钩音频确认"
                     self.enter("hooked", now)
                     return "FishingBite", score, attack
             if rms >= .018 and rise >= .008 and bands[1] > .68:
@@ -221,6 +289,9 @@ class Fishing:
         elif phase == "reel" and rms >= .014 and rise >= .003:
             score = sum(x*y for x, y in zip(bands, self.REEL))
             if score >= .91:
+                self.pull_recognized = True
+                self.evidence = "confirmed"
+                self.evidence_reason = "收线音频确认"
                 self.enter("pull", now)
                 return "FishingPull", score, bins
 
@@ -374,12 +445,54 @@ class Detector:
         self.vault.reset()
         self.until = {}
         self.previous = frozenset()
+        self._masked_aim = None
+        self._physical_duration = None
         self.next = 0
         self.gait = 0
 
-    def context(self, now, actions, moving, building, menu):
-        cancel = menu or building or "close_ui" in actions or "context_exit" in actions
-        self.fishing.context(now, "use_tool" in actions, "use_tool" in self.previous, cancel)
+    def context(self, now, actions, moving, building, menu, move_mag=None, *, preserve_fishing=False, physical_tool=None, tool_timing=None):
+        exiting = building or "close_ui" in actions or "context_exit" in actions
+        cancel = menu or exiting
+        # The output gate mutes immediately. A short UI flicker must not
+        # invent a tool release/repress or destroy a pending takeoff/cast.
+        if menu and preserve_fishing and not exiting:
+            if self.fishing.phase == "aim" and "use_tool" in self.previous:
+                if physical_tool is False:
+                    # An actual release can occur while the UI hides game actions.
+                    self.fishing.context(now, False, True, False)
+                    self.previous = self.previous - {"use_tool"}
+                    self._masked_aim = None
+                elif physical_tool is None and self._masked_aim is None:
+                    self._masked_aim = now
+            self.gait = 0
+            self.until.pop("moving", None)
+            self.until["menu"] = now + .18
+            return
+        was_hooked = self.fishing.phase == "hooked"
+        edge_at = now
+        if (self._masked_aim is not None and not cancel and self.fishing.phase == "aim"
+                and "use_tool" not in actions and "use_tool" in self.previous):
+            # Legacy publishers have no physical sample. Require a confirmed
+            # release on return before allowing for the obscured audio onset.
+            edge_at = max(self._masked_aim, now-.065, self.fishing.since+self.fishing.AIM_MIN)
+            edge_at = min(now, edge_at)
+        self._masked_aim = None
+        pressed = "use_tool" in actions
+        previous = "use_tool" in self.previous
+        if cancel or not previous:
+            self._physical_duration = None
+        if pressed and tool_timing and tool_timing[1] is not None:
+            self._physical_duration = tool_timing[0] - tool_timing[1]
+        # Determine eligibility from the user's hold. Start listening only
+        # when the game actually receives the up edge, never before it.
+        if (previous and not pressed and not cancel and self.fishing.phase == "aim"
+                and self._physical_duration is not None):
+            self.fishing.since = edge_at - self._physical_duration
+        self.fishing.context(edge_at, pressed, previous, cancel)
+        if was_hooked and self.fishing.phase == "reel":
+            # A recently closed overlay can delay the first accepted RT edge.
+            # Still require a confirmed bite, a real edge and matching reel audio.
+            self.fishing.reel_after_menu = self.until.get("menu", 0) >= now
         self.vault.context(now, "vault" in actions, "vault" in self.previous,
                            cancel or self.fishing.phase in ("reel", "pull"))
         if menu or building or self.fishing.phase in ("reel", "pull"):
@@ -390,15 +503,15 @@ class Detector:
             self.mining.reset(now)
         for action in actions - self.previous:
             self.until[action] = now + (.95 if action == "vault" else .4)
+        self.gait = next_gait(self.gait, actions, actions - self.previous,
+                              moving and not menu and not building,
+                              .75 if move_mag is None else move_mag)
         self.previous = actions
-        self.gait = 0
-        if moving and not menu:
-            if "slow_walk" in actions:
-                self.gait = 1
-            elif "sprint" in actions:
-                self.gait = 3
+        moving = bool(self.gait)
+        if not moving:
+            self.until.pop("moving", None)
         for key, active in (("moving", moving), ("building", building), ("menu", menu),
-                            ("ambient", True), ("use_tool", "use_tool" in actions)):
+                            ("use_tool", "use_tool" in actions)):
             if active:
                 self.until[key] = now + .18
 
@@ -437,13 +550,19 @@ class Detector:
             if self._accept_tool(label, score, bins, templates, .91 if label == "FishingPull" else .94):
                 self.next = now + .15
                 return label
-            self.fishing.reset()
+            self.fishing.reset("钓鱼音频事件未被模板确认")
+            return
+        # 只有被真实音频/画面证据确认的钓鱼会话才排他；普通工具长按建立的
+        # 候选状态必须继续识别脚步、跳跃、砍树等行为，不能吞掉其他动作。
+        if self.fishing.confirmed and self.fishing.phase in ("wait", "hooked", "reel", "pull"):
             return
         if vault_enabled:
             vault = self.vault.match(now, metrics)
             if vault:
                 label, score, bins = vault
                 if self._accept_vault(label, score, bins, templates):
+                    if not self.fishing.confirmed:
+                        self.fishing.reset("跳跃证据，结束冲突的钓鱼候选")
                     self.next = now + (.12 if label == "JumpTakeoff" else .15)
                     return label
                 if label == "JumpTakeoff":
@@ -455,7 +574,8 @@ class Detector:
                 if self._accept_tool("TreeChop", score, metrics[3:67], templates):
                     self.chop.pressed = None
                     self.mining.reset()
-                    self.fishing.reset()
+                    if not self.fishing.confirmed:
+                        self.fishing.reset("砍树证据，结束冲突的钓鱼候选")
                     self.next = now + .4
                     return "TreeChop"
                 return
@@ -465,7 +585,8 @@ class Detector:
                 if self._accept_tool("MiningHit", score, metrics[3:67], templates, .88):
                     self.mining.pressed = None
                     self.chop.reset()
-                    self.fishing.reset()
+                    if not self.fishing.confirmed:
+                        self.fishing.reset("挖矿证据，结束冲突的钓鱼候选")
                     self.next = now + .4
                     return "MiningHit"
                 return
@@ -484,8 +605,10 @@ class Detector:
             score = sum(a*b for a, b in zip(vector, sample))
             if not positive:
                 negative = max(negative, score)
+            elif label in MOVEMENT_EFFECTS and label != GAIT_EFFECT.get(self.gait):
+                continue
             elif label not in ("TreeChop", "MiningHit", "FishingBite", "FishingPull", "JumpTakeoff", "Landing") and any(
-                    self.until.get(key, 0) >= now for key in CONTEXT[label]):
+                    self.until.get(key, 0) >= now for key in CONTEXT.get(label, ())):
                 scores[label] = max(score, scores.get(label, 0))
         ranking = sorted(scores.items(), key=lambda x: -x[1])
         if not ranking:

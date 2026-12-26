@@ -88,6 +88,9 @@ class ReviewAuditFixesTests(unittest.TestCase):
                     mock.patch("gamepad.daemon.time.monotonic", return_value=10.45):
                 daemon.manager.read = lambda _d: Reading(connected=True, pressed=frozenset({Button.NORTH}))
                 daemon.step(1 / 120)
+                self.assertFalse(daemon._build_mode)  # still eligible for LB+Y
+                daemon.manager.read = lambda _d: Reading(connected=True)
+                daemon.step(1 / 120)
                 self.assertTrue(daemon._build_mode)
                 self.assertIn((sm.VK["K"], True), events)
                 self.assertNotIn((sm.VK["F"], True), events)

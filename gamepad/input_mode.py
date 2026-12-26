@@ -181,9 +181,8 @@ class InputModeDetector:
 
     def note_synthetic_output(self, *, now: float | None = None) -> None:
         """Called whenever PetitPad emits a SendInput event."""
-        ts = time.monotonic() if now is None else float(now)
-        with self._lock:
-            self._last_synthetic_mono = ts
+        # Single float store is atomic under CPython; avoid lock contention with 500Hz look pacer.
+        self._last_synthetic_mono = time.monotonic() if now is None else float(now)
 
     def note_controller_reading(self, reading: Reading | None, *, now: float | None = None) -> str:
         """Feed a live controller frame; switches back to controller mode on meaningful activity."""
@@ -253,7 +252,7 @@ class InputModeDetector:
 
         if fire_callback and cb is not None:
             try:
-                cb(kind, int(vkey))
+                cb(kind, int(button_flags if kind == "mouse" else vkey))
             except Exception:
                 pass
         return mode_now

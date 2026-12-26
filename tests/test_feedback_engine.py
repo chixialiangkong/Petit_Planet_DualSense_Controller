@@ -47,7 +47,7 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             p = Presets(Path(root))
             key = p.upload(base64.b64encode(data.getvalue()))
-            p.update({"effects": {"Rain": {"wav": key, "wave": "wav"}}})
+            p.update({"effects": {"ItemPickup": {"wav": key, "wave": "wav"}}})
             self.assertEqual(p.samples[key], bytes([3, 0, 4, 0]) * 64)
         with self.assertRaises(ValueError):
             decode_wav(data.getvalue()[:-1])
@@ -128,9 +128,13 @@ class DSPTests(unittest.TestCase):
         cfg, s = self.cfg, self.s
         m = Mixer(s)
         for key, effect in cfg["effects"].items():
+            if key == "Footstep":
+                self.assertFalse(m.play(cfg, effect, 0, {}))
+                continue
             self.assertTrue(m.play(cfg, effect, 0, {}))
             self.assertFalse(m.play(cfg, effect, .01, {}))
-            m.render(cfg, .01, True, True)
+            gait = {"SlowWalk": 1, "Walk": 2, "Run": 3}.get(key, 0)
+            m.render(cfg, .01, True, True, gait=gait, moving=bool(gait))
             self.assertGreater(max(s.block), 0)
             m.clear()
         for _ in range(12):
@@ -142,6 +146,8 @@ class DSPTests(unittest.TestCase):
 
     def test_wav_channels_and_continuous_limit(self):
         m, cfg = Mixer(self.s), self.cfg
+        # Even a stale config cannot mix the old music bed.
+        cfg["ambient"] = True
         effect = dict(cfg["effects"]["TreeChop"], wave="wav", wav="a")
         m.play(cfg, effect, 0, {"a": bytes([0, 90, 0, 0]) * 480})
         out = m.render(cfg, 0, False, False)
@@ -150,7 +156,12 @@ class DSPTests(unittest.TestCase):
         self.s.background[0] = 1
         m.render(cfg, 1, False, True)
         self.assertEqual(m.render(cfg, 6.01, False, True).left, 0)
-        self.assertGreater(m.render(cfg, 7.1, False, True).left, 0)
+        # 冷却结束后不得自动恢复同一异常背景信号；只有新的有效事件/状态变化才解除闩锁。
+        self.assertEqual(m.render(cfg, 7.1, False, True).left, 0)
+        m.rearm("测试：有效动作")
+        self.assertEqual(m.render(cfg, 7.1, False, True).left, 0)
+        self.assertTrue(m.play(cfg, cfg["effects"]["TreeChop"], 7.2, {}))
+        self.assertGreater(m.render(cfg, 7.2, False, True).left, 0)
 
     def test_cadence_from_audio_without_periodic_fake_steps(self):
         burst = PCM(*(int(sum(1800 * math.sin(f * math.tau * (i // 2) / 48000)

@@ -147,6 +147,7 @@ class BluetoothStabilityTests(unittest.TestCase):
         self.assertIsNotNone(adapter_before)
 
         with mock.patch.object(daemon, "_refresh_game_status", return_value={"game_pid": 999, "foreground": True, "game_running": True}), \
+             mock.patch.object(daemon.sink, "_is_target_foreground", return_value=True), \
              mock.patch.object(daemon.sink, "apply_actions", return_value=True):
             daemon.sink.last_send_ok = True
             # Frame 0: normal push + mouse mode enabled
@@ -194,6 +195,7 @@ class BluetoothStabilityTests(unittest.TestCase):
                 if length != 49:
                     return 0
                 writes.append(bytes(buf.raw[:length]))
+                _w._obj.value = length
                 return 1
 
         bt_path = "\\\\?\\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002057e_pid&2009"
@@ -209,6 +211,7 @@ class BluetoothStabilityTests(unittest.TestCase):
         reader.connected = True
         reader._handle = 88
         reader._init_device(88)
+        reader._handle_frame(b"\x30" + bytes(48))
 
         self.assertTrue(reader.handshake_results.get("03-30"))
         self.assertTrue(reader.handshake_results.get("48-01"))

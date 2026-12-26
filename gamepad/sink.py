@@ -5,6 +5,9 @@
 """
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import dataclass
+import contextlib
 import ctypes
 import math
 import os
@@ -13,6 +16,7 @@ import threading
 import time
 from ctypes import wintypes
 
+from .bounded_io import global_stuck_exhausted, register_stuck_thread
 from .bindings import ACTIONS_BY_ID
 from .engine import Command
 from .input_mode import PETITPAD_EXTRA_INFO
@@ -47,10 +51,16 @@ CONTEXT_BUTTON_TOP_H = 0.035
 # 3D 锁光标视角下，先按住 LALT 等待游戏放出自由光标再移动点击，避免视角抖动与光标重居中吞点击。
 CONTEXT_ALT_WAIT_SECONDS = 0.055
 CONTEXT_ALT_RELEASE_GRACE = 0.030
+CONTEXT_ALT_JOB_TIMEOUT_SECONDS = 0.350
+CONTEXT_CLICK_RETRY_SECONDS = 0.250
+CLICK_RETRY_SECONDS = 0.250
+CLICK_RETRY_MAX_ATTEMPTS = 8
 # 聊天 Enter 安全间隔：当 LALT 刚处于按下态时，必须先松开 LALT 并等待 ≥3 个 60fps 帧再发 Enter，
 # 避免 Windows / Unity 把同帧内的 LALT UP + ENTER DOWN 识别成 Alt+Enter（切换全屏/窗口）。
 ENTER_ALT_PRE_DELAY_SECONDS = 0.055
 ENTER_ALT_POST_GRACE_SECONDS = 0.045
+# 两阶段延迟 Enter 最长等待时间：若 LALT 异常长期未释放，超时即作废，绝不跨场景补发。
+ENTER_PENDING_MAX_AGE_SECONDS = 0.50
 
 
 def resolve_context_button_pos(
@@ -108,6 +118,7 @@ VK = {
     # 方向键虚拟键码：网格导航已改为鼠标跳格，此处保留供底层兼容与用户自定义改键。
     "UP": 0x26, "DOWN": 0x28, "LEFT": 0x25, "RIGHT": 0x27,
 }
+VK_NAMES = {code: name for name, code in VK.items()}
 
 # 旧版兼容映射
 ACTION_KEYS = {
@@ -133,6 +144,10 @@ KEY_PULSE_QUEUE_LIMIT = 8
 KEY_PULSE_GAP_SECONDS = CLICK_GAP_SECONDS
 # 滚轮按住时的重复间隔：聊天列表 / 种地工具栏连续滚动，又不至于 120Hz 每帧一格。
 WHEEL_REPEAT_SECONDS = 0.09
+# 长按渐进加速：从 90ms 逐步缩短到 35ms（约 28 格/秒），松手即停，避免列表越滚越快失控。
+WHEEL_REPEAT_MIN_SECONDS = 0.035
+WHEEL_ACCEL_STEPS = 6
+WHEEL_TAP_QUEUE_LIMIT = 6  # 失焦/暂停前排队的有效点按上限（非阻塞）
 # 方向键虚拟键码集合：_key 发送时带 KEYEVENTF_EXTENDEDKEY 的通用防护，
 # 避免系统把方向键当成小键盘 8/4/6/2（网格导航已不再走键盘方向键）。
 ARROW_VKS = frozenset({VK["UP"], VK["DOWN"], VK["LEFT"], VK["RIGHT"]})
@@ -153,31 +168,19 @@ def resolve_output_vks(output: str) -> tuple[int, ...]:
         return ()
     return tuple(VK[p] for p in parts)
 
-# P2：SendInput 的 MOUSEINPUT.dx/dy 只能是整数像素，低速微调右摇杆时每帧位移
-# 可能不足 1px。旧逻辑用 int() 向零截断 + 余数累积，「攒满 1px 才发一次」会
-# 形成固定间隔的一格一格阶梯感。用确定性低差异相位（黄金比例共轭）把不足
-# 1px 的尾数在时间上打散；误差全部留在 carry 里，长期平均速率严格守恒。
-_DITHER_STEP = 0.6180339887498949
+def _quantize_axis(total: float, delta: float) -> int:
+    """把浮点累积位移量化成整像素：确定性四舍五入 + 小数余量累加。
 
-
-def _quantize_axis(total: float, delta: float, phase: float) -> int:
-    """把浮点累积位移量化成整像素，尾数做确定性时间抖动（P2）。
-
-    * 整数部分照常发送；
-    * 不足 1px 的尾数按逐帧推进的低差异相位提前凑成 1px，把规则阶梯
-      打散成高频抖动；误差留在调用方的 carry 中，平均速率守恒；
-    * 仅当本轴有新连续输入且方向一致时允许提前凑整 —— 否则玩家松手后
-      残留尾数会自己把视角再推 1px，或产生反向脉冲。
+    移除主动注入的时间抖动量化，避免放大 60 FPS 帧间位移方差；
+    小数余量（rem = total - round(total)）留在调用方累加，长期平均速率严格守恒。
+    仅当本轴有非零输入时输出，且绝不发出与输入方向相反的脉冲。
     """
-    if total == 0.0:
+    if total == 0.0 or delta == 0.0:
         return 0
-    sign = 1 if total > 0 else -1
-    magnitude = abs(total)
-    whole = int(magnitude)
-    frac = magnitude - whole
-    if frac and delta != 0.0 and (total > 0) == (delta > 0) and frac >= phase:
-        whole += 1
-    return sign * whole
+    out = int(round(total))
+    if out != 0 and (out > 0) != (delta > 0):
+        return 0
+    return out
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -238,6 +241,9 @@ def _user32():
         return None
     dll = ctypes.WinDLL("user32", use_last_error=True)
     dll.GetForegroundWindow.restype = wintypes.HWND
+    dll.FindWindowW.restype = wintypes.HWND
+    dll.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+    dll.SendInput.restype = wintypes.UINT
     dll.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     dll.GetWindowThreadProcessId.restype = wintypes.DWORD
     return dll
@@ -248,6 +254,10 @@ def _kernel32():
         return None
     dll = ctypes.WinDLL("kernel32", use_last_error=True)
     dll.OpenProcess.restype = wintypes.HANDLE
+    dll.CloseHandle.argtypes = [wintypes.HANDLE]
+    dll.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+    ]
     dll.GetCurrentThread.restype = ctypes.c_void_p
     dll.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
     return dll
@@ -256,7 +266,9 @@ def _kernel32():
 def _advapi32():
     if sys.platform != "win32":
         return None
-    return ctypes.WinDLL("advapi32", use_last_error=True)
+    dll = ctypes.WinDLL("advapi32", use_last_error=True)
+    dll.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    return dll
 
 
 USER32 = _user32()
@@ -266,7 +278,12 @@ ADVAPI32 = _advapi32()
 _FG_FAST_TTL_SECONDS = 0.50
 LOOK_PACER_HZ = 500.0
 LOOK_PACER_INTERVAL = 1.0 / LOOK_PACER_HZ
+# 单步 dt 上限（<= 20ms，取 10ms 兼顾短暂阻塞恢复后不出现补偿性大跳与微步粒度）
+LOOK_PACER_MAX_DT = 0.010
 LOOK_PACER_WATCHDOG_SECONDS = 0.045
+LOOK_MOTOR_OVERLAP_LIMIT = 0.070
+# 单个 120 Hz 漏读最多跨过两次采样；绝不延长最后有效输入的截止时间。
+LOOK_GAP_LIMIT_SECONDS = 0.020
 LOOK_PACER_GLIDE_TAU = 0.006
 
 _DPI_AWARENESS_READY = False
@@ -435,9 +452,7 @@ def _remember_game_window(hwnd: int) -> None:
 def _exe_matches_game(exe: str) -> bool:
     """进程名是否为目标游戏本体（不读窗口类，不猜宿主进程）。"""
     exe = (exe or "").lower()
-    return bool(exe) and (
-        exe in GAME_EXE_NAMES or "petitplanet" in exe or "xingbugudi" in exe
-    )
+    return exe in GAME_EXE_NAMES
 
 
 def _title_matches_game(title: str) -> bool:
@@ -446,42 +461,26 @@ def _title_matches_game(title: str) -> bool:
     return bool(title) and any(tok in title for tok in GAME_TITLE_TOKENS)
 
 
-def _matches_game(hwnd: int) -> bool:
-    """综合进程名与窗口标题判定目标窗口，窗口类不作身份依据。
-
-    只有能区分具体游戏的强证据（exe 命中或标题命中）才认定为《星布谷地》；
-    身份无法确认时安全失败，绝不向未知窗口注入键鼠。进程名读不到（反作弊）
-    时仍可用标题命中来兼容；两者都读不到则不予认定。
-    """
+def _matches_game(hwnd: int, *, cached: bool = False) -> bool:
+    """A browser tab or launcher may contain the game name in its title."""
     if not hwnd:
         return False
     exe = _window_process_exe(hwnd)
     if _exe_matches_game(exe):
         return True
+    if exe:
+        return False
+    # If process lookup is denied, corroborate the title with the window
+    # class when available. The class alone cannot identify a particular game.
+    cls = _window_class(hwnd)
+    if cls and cls not in ("unitywndclass", "unitycontainerwndclass"):
+        return False
     title = _window_title(hwnd)
-    return _title_matches_game(title)
+    return _title_matches_game(title) if title else cached
 
 
 def _cached_window_valid(hwnd: int) -> bool:
-    """复核缓存的游戏窗口是否仍可信任。
-
-    缓存窗口此前已经过强判据确认。先做无消息阻塞的进程名核验；一旦进程名已确认是
-    游戏本体即直接放行，不再向游戏窗口线程发 GetWindowTextW（避免 Unity 渲染繁忙时
-    跨进程 WM_GETTEXT 阻塞输入线程）。仅当进程名读不到或非游戏时才查询窗口标题。
-    """
-    if not hwnd or not _window_alive(hwnd):
-        return False
-    exe = _window_process_exe(hwnd)
-    if _exe_matches_game(exe):
-        return True
-    title = _window_title(hwnd)
-    if _title_matches_game(title):
-        return True
-    # 读到明确「非游戏」的进程名或标题 → 句柄已被复用 / 游戏已退出，缓存失效。
-    # 只有 exe 与标题都读不到（反作弊同时拒绝两类查询）时才沿用缓存，避免抖动。
-    if (exe and not _exe_matches_game(exe)) or (title and not _title_matches_game(title)):
-        return False
-    return True
+    return bool(hwnd and _window_alive(hwnd) and _matches_game(hwnd, cached=True))
 
 
 def find_game_window() -> int:
@@ -564,6 +563,18 @@ def _game_pid_reason(hwnd: int, pid: int, elevated: bool, admin: bool) -> str:
     if not _exe_matches_game(exe):
         return "exe_unverified"
     return "pid_unstable"
+
+
+def foreground_game_status() -> dict | None:
+    """Independent minimal probe when enumerating all windows is blocked."""
+    if USER32 is None:
+        return None
+    hwnd = int(USER32.GetForegroundWindow() or 0)
+    pid = game_audio_pid(hwnd)
+    if not pid or int(USER32.GetForegroundWindow() or 0) != hwnd:
+        return None
+    return dict(game_running=True, game_pid=pid, game_pid_reason="ok", game_hwnd=hwnd,
+                foreground=True, fg_matched=True, uipi_blocked=False)
 
 
 def game_status() -> dict:
@@ -750,11 +761,57 @@ def foreground_game_client() -> tuple[int, int, int, int] | None:
     return bounds if x <= bounds[0] < bounds[2] <= x+width and y <= bounds[1] < bounds[3] <= y+height else None
 
 
+@dataclass
+class _SendChannel:
+    accepted: int = 0
+    rejected: int = 0
+    last_accepted: float | None = None
+    last_rejected: float | None = None
+    error: int = 0
+    ok: bool = True
+
+    def record(self, ok: bool, err: int) -> None:
+        self.ok = ok
+        if ok:
+            self.accepted += 1
+            self.last_accepted = time.monotonic()
+        else:
+            self.rejected += 1
+            self.last_rejected = time.monotonic()
+            self.error = err
+
+
+def _send_channel(item: INPUT) -> str:
+    if item.type != INPUT_MOUSE:
+        return "key_channel"
+    flags = item.mi.dwFlags
+    if flags & MOUSEEVENTF_MOVE:
+        return "pointer_channel" if flags & MOUSEEVENTF_ABSOLUTE else "look_channel"
+    if flags & MOUSEEVENTF_WHEEL:
+        return "wheel_channel"
+    if flags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP):
+        return "left_channel"
+    if flags & (MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_RIGHTUP):
+        return "right_channel"
+    return "middle_channel"
+
+
+@dataclass
+class _QueuedClick:
+    expires: float
+    action: str | None
+    hwnd: int | None
+    point: tuple[int, int] | None
+    attempts: int = 0
+
+
 class InputSink:
     """维护按下状态与非阻塞点按脉冲队列，失焦或退出时保证全部释放。"""
 
     def __init__(self) -> None:
         self._keys: set[int] = set()
+        self.last_left_up = ""
+        self.release_reason = "释放输入"
         self._left = False
         self._right = False
         self._middle = False
@@ -765,10 +822,9 @@ class InputSink:
         self._key_pulse_released_at = 0.0
         self._left_pulse_until = 0.0
         self._right_pulse_until = 0.0
-        # 切换式点击（冲刺开/关）的待发队列：每次 tap 累加一个完整 click，
-        # 由 _sync_mouse_clicks 逐帧发出独立的 down→up，防止连点被合并成长按。
-        self._left_clicks_pending = 0
-        self._right_clicks_pending = 0
+        # 普通点按按入队时间过期，场景点击独占带窗口校验的目标槽。
+        self._clicks: dict[str, deque[_QueuedClick]] = {"left": deque(), "right": deque()}
+        self.frame_clicks: set[str] = set()
         # 上一次 click 松开时刻：连点之间强制最小释放间隔，见 _sync_mouse_clicks。
         self._left_click_released_at = 0.0
         self._right_click_released_at = 0.0
@@ -780,63 +836,138 @@ class InputSink:
         self._pending_enter_job: dict | None = None
         self._carry_x = 0.0
         self._carry_y = 0.0
-        self._dither_phase = 0.0  # P2 量化抖动的确定性低差异相位
         self._last_delta_x = 0.0  # 上一帧连续输入方向，用于识别真正的换向
         self._last_delta_y = 0.0
         # 场景按钮点击的待核验目标：真正按下左键前再核对前台窗口与光标位置。
         self._context_click_target: tuple[tuple[int, int, int, int], int, int] | None = None
         # 3D 锁光标场景按钮状态机：None 或 {"phase": "alt_wait"|"click_hold", "until": float, "bounds": ..., "x": int, "y": int}
+        self._context_hwnd = None
+        self._context_retry_until = None
         self._context_alt_job: dict | None = None
         self._wheel_next_at = 0.0  # 滚轮 hold 重复节流的下一次可发送时刻
+        self._wheel_hold_dir = 0  # 当前长按方向（1 上 / -1 下 / 0 松开）
+        self._wheel_hold_steps = 0  # 连续长按已发送的格数，用于渐进加速
+        self._wheel_tap_queue: list[int] = []  # 有上限的非阻塞点按队列（极少使用，预留给同帧多别名）
         # 滚轮发送计数：界面可实时看到事件是否真的送达系统，区分「没触发」与「游戏不响应」。
         self.wheel_up_sent = 0
         self.wheel_down_sent = 0
         self.last_wheel_at = 0.0
         self.active = False
         self.last_send_ok = True
+        self._channels = {name: _SendChannel() for name in (
+            "key_channel", "left_channel", "right_channel", "middle_channel", "wheel_channel", "pointer_channel"
+        )}
+        self._move_stats_lock = threading.Lock()
+        # 500Hz 视角相对位移使用独立计数，避免与 120Hz 按键/鼠标点击争用 _stats_lock
+        self._move_accepted = self._move_rejected = self._move_rejection_error = 0
+        self._move_last_accepted_at = self._move_last_rejected_at = None
+        self._move_last_ok = True
+        self._move_consecutive_failures = 0
+        self._move_fail_since: float | None = None
+        # 帧级发送健康度：本帧是否出现过任何 SendInput 失败。last_send_ok 只表示
+        # 最后一次发送，建造/震动等状态变更不能只看它（K 失败后同帧 RT 成功会
+        # 把 last_send_ok 覆盖为 True，导致误入建造模式）。apply_actions 每帧重置。
+        self.frame_key_downs: set[int] | None = None
+        self._frame_send_failed = False
+        self.frame_send_error = 0
         self.last_error = 0
         self.on_synthetic_output = None
+        self.on_send_event = None
+        self._send_lock = threading.RLock()
+        self._stats_lock = threading.Lock()
         # 前台窗口 (hwnd, pid) 快速核验缓存，消除 120Hz 每帧 OpenProcess + GetWindowTextW 抖动
         self._fg_ok_hwnd = 0
         self._fg_ok_pid = 0
         self._fg_ok_until = 0.0
-        # 500Hz 右摇杆微步插值投递器：消除 120Hz 发送率与 60/144/165/240Hz 游戏帧率的拍频断帧
+        # 500Hz 右摇杆微步插值投递器：每代独立持有停止事件与会话代次，严禁新旧线程同时发送鼠标位移或污染统计
+        self._pacer_lock = threading.Lock()
+        self._pacer_tls = threading.local()
+        self._pacer_gen = 0
         self._pacer_stop = threading.Event()
         self._pacer_wake = threading.Event()
         self._pacer_thread: threading.Thread | None = None
+        self._pacer_old_threads: list[threading.Thread] = []
         self._pacer_target: tuple[float, float, float, bool] = (0.0, 0.0, 0.0, False)
+        self._motor_poll = None
+        # 500Hz 视角输出遥测环形缓冲区（仅由 pacer 线程单写，无锁，零磁盘开销）
+        self._look_intervals_ms: deque[float] = deque(maxlen=500)
+        self.look_interrupt_count: int = 0
+
+    def delivery_status(self) -> tuple[bool, bool, int]:
+        """返回整体状态、相对移动状态和最近仍未恢复的错误，错误码 0 也可能发送失败。"""
+        with self._stats_lock:
+            failed = [(c.last_rejected, c.error) for c in self._channels.values() if not c.ok]
+        with self._move_stats_lock:
+            move_ok = self._move_last_ok
+            if not move_ok:
+                failed.append((self._move_last_rejected_at or 0., self._move_rejection_error))
+        return not failed, move_ok, max(failed)[1] if failed else 0
+
+    @property
+    def effective_send_ok(self) -> bool:
+        return self.delivery_status()[0]
+
+    @property
+    def effective_last_error(self) -> int:
+        return self.delivery_status()[2]
 
     @property
     def pacer_active(self) -> bool:
-        return bool(
-            self._pacer_thread is not None
-            and self._pacer_thread.is_alive()
-            and not self._pacer_stop.is_set()
-        )
+        with self._pacer_lock:
+            return bool(
+                self._pacer_thread is not None
+                and self._pacer_thread.is_alive()
+                and not self._pacer_stop.is_set()
+            )
 
     def start_look_pacer(self) -> None:
-        """启动 500Hz 右摇杆微步投递线程（真鼠标级回报密度，空闲时零 CPU 休眠）。"""
-        if self.pacer_active:
-            return
-        self._pacer_stop.clear()
-        self._pacer_wake.clear()
-        self._pacer_target = (0.0, 0.0, 0.0, False)
-        self._pacer_thread = threading.Thread(
-            target=self._look_pacer_loop,
-            name="petitpad-look-pacer",
-            daemon=True,
-        )
-        self._pacer_thread.start()
+        """启动 500Hz 右摇杆微步投递线程（每代独立停止事件与代次，绝不复活旧阻塞线程）。"""
+        with self._pacer_lock:
+            self._pacer_old_threads[:] = [t for t in self._pacer_old_threads if t.is_alive()]
+            if (
+                self._pacer_thread is not None
+                and self._pacer_thread.is_alive()
+                and not self._pacer_stop.is_set()
+            ):
+                return
+            # One replacement is enough. Repeated restarts must not leak senders.
+            if len(self._pacer_old_threads) >= 2 or global_stuck_exhausted():
+                return
+            with self._move_stats_lock:
+                self._pacer_gen += 1
+                gen = self._pacer_gen
+            stop_ev = threading.Event()
+            wake_ev = threading.Event()
+            self._pacer_stop = stop_ev
+            self._pacer_wake = wake_ev
+            self._pacer_target = (0.0, 0.0, 0.0, False)
+            thread = threading.Thread(
+                target=self._look_pacer_loop,
+                args=(gen, stop_ev, wake_ev),
+                name=f"petitpad-look-pacer-g{gen}",
+                daemon=True,
+            )
+            self._pacer_thread = thread
+            thread.start()
 
     def stop_look_pacer(self) -> None:
-        """安全停止 500Hz 右摇杆微步投递线程。"""
-        self._pacer_target = (0.0, 0.0, 0.0, False)
-        self._pacer_stop.set()
-        self._pacer_wake.set()
-        thread = self._pacer_thread
+        """安全停止当前代次 500Hz 视角线程；即使旧线程底层阻塞超时，也不会在重启后恢复发包或污染新代统计。"""
+        with self._pacer_lock:
+            self._pacer_target = (0.0, 0.0, 0.0, False)
+            with self._move_stats_lock:
+                self._pacer_gen += 1
+            self._pacer_stop.set()
+            self._pacer_wake.set()
+            thread = self._pacer_thread
+            self._pacer_thread = None
+            if thread is not None and thread.is_alive():
+                self._pacer_old_threads.append(thread)
         if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=0.5)
-        self._pacer_thread = None
+        if thread is not None and thread.is_alive():
+            register_stuck_thread(thread)
+        with self._pacer_lock:
+            self._pacer_old_threads[:] = [t for t in self._pacer_old_threads if t.is_alive()]
 
     def set_look_velocity(
         self, vx: float, vy: float, *, allow_any_window: bool = False
@@ -845,17 +976,76 @@ class InputSink:
         if vx == 0.0 and vy == 0.0:
             self._pacer_target = (0.0, 0.0, 0.0, False)
             return
-        prev_vx, prev_vy, _, _ = self._pacer_target
+        now = time.perf_counter()
+        _, _, previous_deadline, _ = self._pacer_target
         self._pacer_target = (
             float(vx),
             float(vy),
-            time.perf_counter() + LOOK_PACER_WATCHDOG_SECONDS,
+            now + LOOK_PACER_WATCHDOG_SECONDS,
             bool(allow_any_window),
         )
-        if prev_vx == 0.0 and prev_vy == 0.0:
+        # 比较必须在发布后进行，线程可能在取得 now 后被抢占至旧目标过期。
+        if time.perf_counter() >= previous_deadline:
             self._pacer_wake.set()
 
-    def _look_pacer_loop(self) -> None:
+    def begin_motor_poll(self, windows, slot: int) -> None:
+        target = self._pacer_target
+        now = time.perf_counter()
+        if not target[3] and now < target[2]:
+            self._motor_poll = (target, windows, slot, now)
+
+    def end_motor_poll(self) -> None:
+        self._motor_poll = None
+
+    def _waiting_on_motor(self, target, now: float) -> bool:
+        # Only bridge a slow write overlapping the same in-game input poll.
+        # Neither a new target nor another slot can renew the original deadline.
+        poll = self._motor_poll
+        if poll is None or poll[0] is not target:
+            return False
+        _, windows, slot, started = poll
+        if now >= target[2] - LOOK_PACER_WATCHDOG_SECONDS + LOOK_MOTOR_OVERLAP_LIMIT:
+            return False
+        window = windows.get(slot)
+        if window is None:
+            return False
+        begin, end = window
+        return (end is None or now - end <= .003) and (
+            (now if end is None else end) - max(started, begin) >= .008)
+
+    def limit_look_gap(self) -> None:
+        """保留最后有效速度，按原采样时间缩短保护期限，不刷新看门狗。"""
+        vx, vy, expires, any_win = self._pacer_target
+        cutoff = expires - LOOK_PACER_WATCHDOG_SECONDS + LOOK_GAP_LIMIT_SECONDS
+        if any_win or time.perf_counter() >= cutoff:
+            self.set_look_velocity(0.0, 0.0)
+        else:
+            self._pacer_target = (vx, vy, cutoff, False)
+
+    def _look_pacer_loop(
+        self,
+        gen: int | None = None,
+        stop_ev: threading.Event | None = None,
+        wake_ev: threading.Event | None = None,
+    ) -> None:
+        if gen is None:
+            gen = self._pacer_gen
+        if stop_ev is None:
+            stop_ev = self._pacer_stop
+        if wake_ev is None:
+            wake_ev = self._pacer_wake
+        self._pacer_tls.gen = gen
+        try:
+            self._look_pacer_loop_body(gen, stop_ev, wake_ev)
+        finally:
+            self._pacer_tls.gen = None
+
+    def _look_pacer_loop_body(
+        self,
+        gen: int,
+        stop_ev: threading.Event,
+        wake_ev: threading.Event,
+    ) -> None:
         if KERNEL32 is not None:
             try:
                 KERNEL32.SetThreadPriority(KERNEL32.GetCurrentThread(), 2)  # THREAD_PRIORITY_HIGHEST
@@ -867,26 +1057,40 @@ class InputSink:
         carry_y = 0.0
         last_dx = 0.0
         last_dy = 0.0
-        phase = 0.0
         last_t = 0.0
+        last_emit_at = 0.0
         deadline = time.perf_counter()
-        while not self._pacer_stop.is_set():
-            tvx, tvy, expires, any_win = self._pacer_target
+        while not stop_ev.is_set() and self._pacer_gen == gen:
+            target = self._pacer_target
+            tvx, tvy, expires, any_win = target
             now = time.perf_counter()
-            if now >= expires:
+            if now >= expires and not self._waiting_on_motor(target, now):
+                if tvx != 0.0 or tvy != 0.0:
+                    with self._move_stats_lock:
+                        if self._pacer_gen != gen:
+                            break
+                        self.look_interrupt_count += 1
                 tvx = 0.0
                 tvy = 0.0
             if tvx == 0.0 and tvy == 0.0:
                 cur_vx = 0.0
                 cur_vy = 0.0
+                carry_x = 0.0
+                carry_y = 0.0
+                last_dx = 0.0
+                last_dy = 0.0
                 last_t = 0.0
-                self._pacer_wake.wait(0.05)
-                self._pacer_wake.clear()
+                last_emit_at = 0.0
+                wake_ev.clear()
+                # 先清信号再核对快照，避免在进入等待前丢失恢复帧或停止信号。
+                if target is self._pacer_target and not stop_ev.is_set() and self._pacer_gen == gen:
+                    wake_ev.wait(0.05)
                 deadline = time.perf_counter()
                 continue
             # 正在执行右上角场景按钮绝对坐标点击时暂不叠加相对位移，防止偏移点击落点
             if self._context_click_target is not None or self._context_alt_job is not None:
                 last_t = now
+                last_emit_at = 0.0
                 time.sleep(LOOK_PACER_INTERVAL)
                 deadline = time.perf_counter()
                 continue
@@ -898,42 +1102,94 @@ class InputSink:
                     cur_vy = 0.0
                     carry_x = 0.0
                     carry_y = 0.0
+                    last_dx = 0.0
+                    last_dy = 0.0
                     last_t = 0.0
+                    last_emit_at = 0.0
                     time.sleep(LOOK_PACER_INTERVAL)
                     deadline = time.perf_counter()
                     continue
 
-            sub_dt = (
-                LOOK_PACER_INTERVAL
-                if last_t <= 0.0
-                else min(0.010, max(0.0002, now - last_t))
-            )
+            if last_t <= 0.0:
+                sub_dt = LOOK_PACER_INTERVAL
+            else:
+                elapsed = now - last_t
+                if elapsed <= 0.0:
+                    time.sleep(LOOK_PACER_INTERVAL)
+                    deadline = time.perf_counter()
+                    continue
+                sub_dt = min(LOOK_PACER_MAX_DT, elapsed)
             last_t = now
             if cur_vx == 0.0 and cur_vy == 0.0:
                 cur_vx = tvx
                 cur_vy = tvy
             else:
+                # 快速反向立即截断旧方向速度与残余，彻底消除反向拖尾
+                if cur_vx * tvx < 0.0:
+                    cur_vx = 0.0
+                    carry_x = 0.0
+                if cur_vy * tvy < 0.0:
+                    cur_vy = 0.0
+                    carry_y = 0.0
                 alpha = 1.0 - math.exp(-sub_dt / LOOK_PACER_GLIDE_TAU)
                 cur_vx += (tvx - cur_vx) * alpha
                 cur_vy += (tvy - cur_vy) * alpha
+                if tvx == 0.0 and abs(cur_vx) < 1.0:
+                    cur_vx = 0.0
+                if tvy == 0.0 and abs(cur_vy) < 1.0:
+                    cur_vy = 0.0
 
             step_x = cur_vx * sub_dt
             step_y = cur_vy * sub_dt
-            if abs(carry_x) < 1.0 and last_dx * step_x < 0.0:
+            if step_x == 0.0 and step_y == 0.0:
                 carry_x = 0.0
-            if abs(carry_y) < 1.0 and last_dy * step_y < 0.0:
                 carry_y = 0.0
-            last_dx = step_x
-            last_dy = step_y
-            carry_x += step_x
-            carry_y += step_y
-            phase = (phase + _DITHER_STEP) % 1.0
-            dx = _quantize_axis(carry_x, step_x, phase)
-            dy = _quantize_axis(carry_y, step_y, (phase + 0.5) % 1.0)
+                last_dx = 0.0
+                last_dy = 0.0
+                dx = 0
+                dy = 0
+            else:
+                if step_x == 0.0:
+                    carry_x = 0.0
+                    last_dx = 0.0
+                    dx = 0
+                else:
+                    if last_dx * step_x < 0.0:
+                        carry_x = 0.0
+                    last_dx = step_x
+                    total_x = carry_x + step_x
+                    dx = _quantize_axis(total_x, step_x)
+                    carry_x = total_x - dx
+
+                if step_y == 0.0:
+                    carry_y = 0.0
+                    last_dy = 0.0
+                    dy = 0
+                else:
+                    if last_dy * step_y < 0.0:
+                        carry_y = 0.0
+                    last_dy = step_y
+                    total_y = carry_y + step_y
+                    dy = _quantize_axis(total_y, step_y)
+                    carry_y = total_y - dy
+
             if dx or dy:
-                carry_x -= dx
-                carry_y -= dy
-                self._move(dx, dy)
+                if stop_ev.is_set() or self._pacer_gen != gen:
+                    break
+                moved = self._move(dx, dy)
+                # SendInput 可能在驱动中阻塞后才返回；返回后必须再次核验代次，
+                # 严禁旧代次线程在重启后污染新代次的间隔缓冲或中断计数。
+                with self._move_stats_lock:
+                    if stop_ev.is_set() or self._pacer_gen != gen:
+                        break
+                    if moved:
+                        if last_emit_at > 0.0 and now > last_emit_at:
+                            self._look_intervals_ms.append((now - last_emit_at) * 1000.0)
+                        last_emit_at = now
+                    else:
+                        # 模拟鼠标被系统拒绝（如 UIPI 错误码 5）：不得计入正常投递间隔，且必须记为中断。
+                        self.look_interrupt_count += 1
+                        last_emit_at = 0.0
 
             deadline += LOOK_PACER_INTERVAL
             after = time.perf_counter()
@@ -965,7 +1221,9 @@ class InputSink:
             and ts < self._fg_ok_until
         ):
             return True
-        ok = is_game_foreground()
+        # Focus can change during process/title lookup. Never cache a verdict
+        # about the new foreground window against the previous handle.
+        ok = is_game_foreground() and int(USER32.GetForegroundWindow() or 0) == fg
         if ok:
             self._fg_ok_hwnd = fg
             self._fg_ok_pid = int(pid.value)
@@ -1016,17 +1274,96 @@ class InputSink:
         except Exception:
             return False
 
-    def _send(self, item: INPUT) -> bool:
+    @staticmethod
+    def _describe_input(item: INPUT) -> str:
+        if item.type == INPUT_KEYBOARD:
+            vk = int(item.ki.wVk)
+            name = VK_NAMES.get(vk, f"VK_0x{vk:02X}")
+            return f"KEY_{'UP' if (item.ki.dwFlags & KEYEVENTF_KEYUP) else 'DOWN'} {name}"
+        if item.type == INPUT_MOUSE:
+            flags = int(item.mi.dwFlags)
+            if flags & MOUSEEVENTF_LEFTDOWN:
+                return "MOUSE_LEFT_DOWN"
+            if flags & MOUSEEVENTF_LEFTUP:
+                return "MOUSE_LEFT_UP"
+            if flags & MOUSEEVENTF_RIGHTDOWN:
+                return "MOUSE_RIGHT_DOWN"
+            if flags & MOUSEEVENTF_RIGHTUP:
+                return "MOUSE_RIGHT_UP"
+            if flags & MOUSEEVENTF_MIDDLEDOWN:
+                return "MOUSE_MIDDLE_DOWN"
+            if flags & MOUSEEVENTF_MIDDLEUP:
+                return "MOUSE_MIDDLE_UP"
+            if flags & MOUSEEVENTF_WHEEL:
+                return "MOUSE_WHEEL"
+            if flags & MOUSEEVENTF_MOVE:
+                return f"MOUSE_MOVE({item.mi.dx},{item.mi.dy})"
+        return "INPUT"
+
+    def _record_move(self, ok: bool, err: int, *, pacer_gen: int | None = None) -> bool:
+        # 同步回退和视角线程共享移动结果。锁只保护计数，不跨 SendInput 或回调。
+        # 若来自旧代次视角线程的迟到返回（pacer_gen != _pacer_gen），直接丢弃绝不污染新代状态！
+        with self._move_stats_lock:
+            if pacer_gen is not None and pacer_gen != self._pacer_gen:
+                return False
+            if ok:
+                self._move_accepted += 1
+                self._move_last_accepted_at = time.monotonic()
+                self._move_last_ok = True
+                self._move_consecutive_failures = 0
+                self._move_fail_since = None
+            else:
+                now_m = time.monotonic()
+                self._move_rejected += 1
+                self._move_rejection_error = err
+                self._move_last_rejected_at = now_m
+                self._move_last_ok = False
+                self._move_consecutive_failures += 1
+                if self._move_fail_since is None:
+                    self._move_fail_since = now_m
+            return True
+
+    def _send(self, item: INPUT, *, update_status: bool = True) -> bool:
         if USER32 is None:
             return False
-        ctypes.set_last_error(0)
-        sent = USER32.SendInput(1, ctypes.byref(item), ctypes.sizeof(INPUT))
-        if sent != 1:
-            self.last_send_ok = False
-            self.last_error = ctypes.get_last_error()
+        # 同步按键和点击依旧串行；500Hz 独立视角线程只发相对位移（update_status=False），
+        # 完全无锁直达 SendInput 且使用独立统计字段，彻底避免与钓鱼按键/左键点击锁竞争。
+        if update_status:
+            with self._send_lock:
+                ctypes.set_last_error(0)
+                sent = USER32.SendInput(1, ctypes.byref(item), ctypes.sizeof(INPUT))
+                err = ctypes.get_last_error() if sent != 1 else 0
+                ok = sent == 1
+                self.last_send_ok = ok
+                self.last_error = err
+                if not ok and not self._frame_send_failed:
+                    self.frame_send_error = err
+                    self._frame_send_failed = True
+                channel = _send_channel(item)
+                if channel == "look_channel":
+                    self._record_move(ok, err)
+                else:
+                    with self._stats_lock:
+                        self._channels[channel].record(ok, err)
+            trace_cb = self.on_send_event
+            if trace_cb is not None:
+                try:
+                    trace_cb(self._describe_input(item), ok, err)
+                except Exception:
+                    pass
+        else:
+            pacer_gen = getattr(self._pacer_tls, "gen", None)
+            if pacer_gen is not None and pacer_gen != self._pacer_gen:
+                return False
+            ctypes.set_last_error(0)
+            sent = USER32.SendInput(1, ctypes.byref(item), ctypes.sizeof(INPUT))
+            err = ctypes.get_last_error() if sent != 1 else 0
+            ok = sent == 1
+            if not self._record_move(ok, err, pacer_gen=pacer_gen):
+                # 旧代次视角线程在 SendInput 阻塞后迟到返回：不污染新代统计也不触发回调
+                return False
+        if not ok:
             return False
-        self.last_send_ok = True
-        self.last_error = 0
         cb = self.on_synthetic_output
         if cb is not None:
             try:
@@ -1061,32 +1398,48 @@ class InputSink:
             flags = MOUSEEVENTF_MIDDLEDOWN if down else MOUSEEVENTF_MIDDLEUP
         item = INPUT(type=INPUT_MOUSE)
         item.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=flags, time=0, dwExtraInfo=PETITPAD_EXTRA_INFO)
-        return self._send(item)
+        sent = self._send(item)
+        if sent and which == "left" and not down:
+            self.last_left_up = self.release_reason
+        return sent
 
-    def _queue_mouse_click(self, which: str) -> None:
-        """登记一次完整独立的鼠标 click（专供切换式动作：冲刺开/关）。
+    @property
+    def _left_clicks_pending(self) -> int:
+        return len(self._clicks["left"]) + int(self._context_click_target is not None)
 
-        普通 tap 用 max(pulse_until, ts+HOLD) 延长按下时间，适用于「点一下产生
-        一次效果」的动作。但切换式动作（右键冲刺：点一下开、再点一下关）依赖
-        click 的**次数**：旧实现用 max() 合并脉冲，若两次点按间隔小于 48ms，就
-        被并成一次长按，游戏只看到「开」、丢掉「关」，卡在持续冲刺且方向锁定。
+    @property
+    def _right_clicks_pending(self) -> int:
+        return len(self._clicks["right"])
 
-        修复：把每次 tap 累加为待发送 click 数（_right_clicks_pending）。同步
-        阶段用状态机逐个发出完整 down→up：正在按时到点就 up 并递减队列，队列
-        非空则下一帧再 down。这样 N 次点按 = N 对完整 click，次数与真实一致。
-        队列带上限（CLICK_QUEUE_LIMIT），防止异常高频触发造成无界堆积。
-        """
-        if which == "right":
-            self._right_clicks_pending = min(self._right_clicks_pending + 1, CLICK_QUEUE_LIMIT)
-        else:
-            self._left_clicks_pending = min(self._left_clicks_pending + 1, CLICK_QUEUE_LIMIT)
+    def _queue_mouse_click(self, which: str, ts: float, action: str | None = None) -> None:
+        queue = self._clicks[which]
+        while queue and ts >= queue[0].expires:
+            queue.popleft()
+        if len(queue) < CLICK_QUEUE_LIMIT:
+            point = cursor_pos() if action == "confirm_click" else None
+            queue.append(_QueuedClick(ts + CLICK_RETRY_SECONDS, action, self._foreground_hwnd(), point))
 
-    def _context_click_still_valid(self) -> bool:
-        """发送前复核场景按钮目标；无论结果如何都消费一次性目标记录。"""
-        target = self._context_click_target
+    @staticmethod
+    def _foreground_hwnd():
+        get_window = getattr(USER32, "GetForegroundWindow", None)
+        return get_window() if get_window else None
+
+    def _cancel_context_click(self) -> None:
         self._context_click_target = None
-        if target is None:
-            return True
+        self._context_retry_until = None
+        self._context_alt_job = None
+        self._context_hwnd = None
+
+    def _context_click_still_valid(self, ts: float) -> bool:
+        target = self._context_click_target
+        if target is None or (self._context_retry_until is not None and ts >= self._context_retry_until):
+            return False
+        if self._context_hwnd is not None and self._foreground_hwnd() != self._context_hwnd:
+            return False
+        if self._context_alt_job and VK["LALT"] not in self._keys:
+            return False
+        if (self._context_alt_job or self._context_hwnd is not None) and not self.cursor_visible():
+            return False
         bounds, x, y = target
         if foreground_game_client() != bounds:
             return False
@@ -1106,54 +1459,77 @@ class InputSink:
         后突然补发。
         """
         attr = "_right" if which == "right" else "_left"
-        qattr = "_right_clicks_pending" if which == "right" else "_left_clicks_pending"
-        until_attr = "_right_pulse_until" if which == "right" else "_left_pulse_until"
-        released_attr = "_right_click_released_at" if which == "right" else "_left_click_released_at"
+        queue = self._clicks[which]
+        until_attr = f"_{which}_pulse_until"
+        released_attr = f"_{which}_click_released_at"
         is_down = getattr(self, attr)
-
+        while queue and ts >= queue[0].expires:
+            queue.popleft()
         if held_down:
-            # hold 动作（如「使用工具」按住左键）优先：持续按住，丢弃积压 click。
-            self._context_click_target = None
-            setattr(self, qattr, 0)
+            if which == "left":
+                self._cancel_context_click()
+            queue.clear()
             setattr(self, until_attr, 0.0)
             if not is_down and self._mouse_button(which, True):
                 setattr(self, attr, True)
             return
 
-        pending = getattr(self, qattr)
         if is_down:
-            # 正在按下：脉冲到期就松开，完成这一 click。
-            if ts >= getattr(self, until_attr):
-                if self._mouse_button(which, False):
-                    setattr(self, attr, False)
-                    setattr(self, released_attr, ts)
-        elif pending > 0:
-            # 空闲且有待发 click：距上一次松开至少间隔 CLICK_GAP_SECONDS 才再按下。
-            # 60fps 游戏按渲染帧采样，上一对的 up 与这一对的 down 若挤在同一帧内
-            # 会被合并成「没有松开」，连点次数就丢了。
-            if ts - getattr(self, released_attr) >= CLICK_GAP_SECONDS:
-                if which == "left" and self._context_click_target is not None \
-                        and not self._context_click_still_valid():
-                    # 排队期间窗口切换 / 移动或光标被挪走：取消这次场景点击，
-                    # 绝不在错误位置盲点。
-                    setattr(self, qattr, pending - 1)
+            # 已成功按下的按钮必须持续重试释放，不受待发点击有效期限制。
+            if ts >= getattr(self, until_attr) and self._mouse_button(which, False):
+                setattr(self, attr, False)
+                setattr(self, released_attr, ts)
+            return
+
+        context = which == "left" and self._context_click_target is not None
+        if not (context or queue) or ts - getattr(self, released_attr) < CLICK_GAP_SECONDS:
+            return
+        if context:
+            if not self._context_click_still_valid(ts):
+                self._cancel_context_click()
+                return
+        else:
+            click = queue[0]
+            if click.hwnd is not None and self._foreground_hwnd() != click.hwnd:
+                queue.popleft()
+                return
+            if click.point is not None:
+                x, y = cursor_pos()
+                if abs(x - click.point[0]) > 2 or abs(y - click.point[1]) > 2:
+                    queue.popleft()
                     return
-                if self._mouse_button(which, True):
-                    setattr(self, attr, True)
-                    setattr(self, until_attr, ts + TAP_HOLD_SECONDS)
-                    setattr(self, qattr, pending - 1)
+        if self._mouse_button(which, True):
+            setattr(self, attr, True)
+            setattr(self, until_attr, ts + TAP_HOLD_SECONDS)
+            if context:
+                self._context_click_target = None
+                self._context_retry_until = None
+                self.frame_clicks.add("context_exit")
+            else:
+                action = queue.popleft().action
+                if action:
+                    self.frame_clicks.add(action)
+        elif context:
+            if self._context_retry_until is None:
+                self._context_retry_until = ts + CONTEXT_CLICK_RETRY_SECONDS
+        else:
+            queue[0].attempts += 1
+            if queue[0].attempts >= CLICK_RETRY_MAX_ATTEMPTS:
+                queue.popleft()
 
     def _move(self, dx: int, dy: int) -> bool:
         """相对位移：仅用于行走态右摇杆转视角 / 触控板手势。
 
-        注意：相对位移会被 Windows「提高指针精确度」与指针速度放大 1~2 倍且
-        非线性，视角转动与触控板鼠标因此用确定性抖动量化补偿。
+        采用确定性四舍五入 + 小数余量累加量化，500Hz 视角线程走无锁直发路径。
         """
         if not dx and not dy:
             return False
         item = INPUT(type=INPUT_MOUSE)
         item.mi = MOUSEINPUT(dx=dx, dy=dy, mouseData=0, dwFlags=MOUSEEVENTF_MOVE, time=0, dwExtraInfo=PETITPAD_EXTRA_INFO)
-        return self._send(item)
+        # stop 可能已替换线程引用，旧线程仍须经过代次检查，不能回退到同步通道。
+        from_pacer = (getattr(self._pacer_tls, "gen", None) is not None
+                      or threading.current_thread() is self._pacer_thread)
+        return self._send(item, update_status=not from_pacer)
 
     def _move_absolute(self, x: int, y: int) -> bool:
         """把光标移动到虚拟桌面上的物理坐标（SendInput 归一化到 0..65535）。"""
@@ -1183,16 +1559,22 @@ class InputSink:
         再移动光标并点击、最后松开 LALT，彻底避免「视角抖一下、鼠标闪一下就消失、点击被取消」。
         2D 菜单界面光标已可见时直接移动点击，无多余 Alt 闪烁。
         """
-        bounds = foreground_game_client()
-        if bounds is None:
+        if self._context_alt_job or self._left or self._left_clicks_pending:
             return
+        hwnd = self._foreground_hwnd()
+        bounds = foreground_game_client()
+        if bounds is None or self._foreground_hwnd() != hwnd:
+            return
+        self._context_hwnd = hwnd
         x, y = resolve_context_button_pos(bounds, right_h=right_h, top_h=top_h)
         # 仅在真实 Win32 环境下检测到光标隐藏（3D 锁视角）且带时间戳时启用 Alt 解锁状态机；
         # 2D 界面光标已显示或无 USER32 的单测直发移动+点击。
         if USER32 is not None and ts is not None and not self.cursor_visible():
             self._context_alt_job = {
                 "phase": "alt_wait",
+                "deadline": float(ts) + CONTEXT_ALT_JOB_TIMEOUT_SECONDS,
                 "until": float(ts) + CONTEXT_ALT_WAIT_SECONDS,
+                "alt_confirmed_at": None,
                 "bounds": bounds,
                 "x": x,
                 "y": y,
@@ -1200,35 +1582,45 @@ class InputSink:
             return
         if self._move_absolute(x, y):
             self._context_click_target = (bounds, x, y)
-            self._queue_mouse_click("left")
+            self._context_retry_until = ts + CONTEXT_CLICK_RETRY_SECONDS if ts is not None else None
 
     def _advance_context_alt_job(self, ts: float) -> bool:
-        """推进 3D 锁光标场景按钮状态机，返回本帧是否需要保持按住 LALT。"""
+        """先确认 Alt 成功按下并等光标出现，按下鼠标后仍须完成松开。"""
         job = self._context_alt_job
         if job is None:
             return False
-        if foreground_game_client() != job["bounds"]:
-            self._context_alt_job = None
-            self._context_click_target = None
+        if (foreground_game_client() != job["bounds"]
+                or (self._context_hwnd is not None and self._foreground_hwnd() != self._context_hwnd)):
+            self._cancel_context_click()
+            return False
+        # 左键松开由独立状态重试，不能让它无限延长临时 Alt 的持有时间。
+        if ts >= job["deadline"]:
+            self._cancel_context_click()
             return False
         if job["phase"] == "alt_wait":
-            if ts >= job["until"]:
-                x, y = job["x"], job["y"]
-                if self._move_absolute(x, y):
-                    self._context_click_target = (job["bounds"], x, y)
-                    self._queue_mouse_click("left")
-                    job["phase"] = "click_hold"
-                    job["until"] = ts + TAP_HOLD_SECONDS + CONTEXT_ALT_RELEASE_GRACE
-                else:
-                    self._context_alt_job = None
-                    return False
-            return True
-        if job["phase"] == "click_hold":
-            if ts >= job["until"] and not self._left and self._left_clicks_pending == 0:
-                self._context_alt_job = None
+            if self._left or self._left_clicks_pending:
+                self._cancel_context_click()
                 return False
+            if VK["LALT"] not in self._keys:
+                job["alt_confirmed_at"] = None
+                return True
+            if job["alt_confirmed_at"] is None:
+                job["alt_confirmed_at"] = ts
+                job["until"] = ts + CONTEXT_ALT_WAIT_SECONDS
+            if ts < job["until"] or not self.cursor_visible():
+                return True
+            x, y = job["x"], job["y"]
+            if not self._move_absolute(x, y):
+                self._cancel_context_click()
+                return False
+            self._context_click_target = (job["bounds"], x, y)
+            self._context_retry_until = min(job["deadline"], ts + CONTEXT_CLICK_RETRY_SECONDS)
+            job["phase"] = "click_hold"
+            job["until"] = ts + TAP_HOLD_SECONDS + CONTEXT_ALT_RELEASE_GRACE
             return True
-        self._context_alt_job = None
+        if self._left or self._context_click_target is not None or ts < job["until"]:
+            return True
+        self._cancel_context_click()
         return False
 
     def _wheel(self, direction: int) -> bool:
@@ -1267,6 +1659,67 @@ class InputSink:
             if i + 1 < steps:
                 time.sleep(0.04)
         return ok
+
+    def send_stats(self) -> dict:
+        now = time.monotonic()
+
+        def age(stamp):
+            return None if stamp is None else round(max(0., now - stamp), 2)
+
+        with self._stats_lock:
+            channels = {name: dict(accepted=c.accepted, rejected=c.rejected,
+                                   accepted_age=age(c.last_accepted), rejected_age=age(c.last_rejected),
+                                   error=c.error, ok=c.ok) for name, c in self._channels.items()}
+            failed = [(c.last_rejected, c.error) for c in self._channels.values() if not c.ok]
+            last_acc = max((c.last_accepted for c in self._channels.values() if c.last_accepted is not None), default=None)
+            last_rej, err = max(((c.last_rejected, c.error) for c in self._channels.values()
+                                 if c.last_rejected is not None), default=(None, 0))
+        with self._move_stats_lock:
+            acc, rej = self._move_last_accepted_at, self._move_last_rejected_at
+            channels["look_channel"] = dict(
+                accepted=self._move_accepted, rejected=self._move_rejected,
+                accepted_age=age(acc), rejected_age=age(rej), error=self._move_rejection_error,
+                ok=self._move_last_ok, consecutive_failures=self._move_consecutive_failures,
+                fail_duration_sec=age(self._move_fail_since) or 0.0,
+            )
+            if not self._move_last_ok:
+                failed.append((rej or 0., self._move_rejection_error))
+            if acc is not None and (last_acc is None or acc > last_acc):
+                last_acc = acc
+            if rej is not None and (last_rej is None or rej > last_rej):
+                last_rej, err = rej, self._move_rejection_error
+        return dict(ok=not failed, active_error=max(failed)[1] if failed else 0,
+                    accepted=sum(c["accepted"] for c in channels.values()),
+                    rejected=sum(c["rejected"] for c in channels.values()),
+                    accepted_age=age(last_acc), rejected_age=age(last_rej), error=err, **channels)
+
+    def look_stats(self, channel: dict | None = None) -> dict:
+        """视角输出间隔与相对位移发送结果。"""
+        if channel is None:
+            channel = self.send_stats()["look_channel"]
+        base = {k: channel[k] for k in ("accepted", "rejected", "consecutive_failures", "fail_duration_sec", "ok")}
+        base["last_error"] = channel["error"]
+        samples = sorted(self._look_intervals_ms)
+        if not samples:
+            return {
+                "count": 0,
+                "p50_ms": None,
+                "p95_ms": None,
+                "p99_ms": None,
+                "max_ms": None,
+                "interrupts": self.look_interrupt_count,
+                **base,
+            }
+        n = len(samples)
+        return {
+            "count": n,
+            "p50_ms": round(samples[n // 2], 3),
+            "p95_ms": round(samples[min(n - 1, int(n * 0.95))], 3),
+            "p99_ms": round(samples[min(n - 1, int(n * 0.99))], 3),
+            "max_ms": round(samples[-1], 3),
+            "interrupts": self.look_interrupt_count,
+            **base,
+        }
 
     def wheel_stats(self) -> dict:
         return {
@@ -1307,31 +1760,59 @@ class InputSink:
         self._key_pulse_queue.append((vks, until))
 
     def _enter_is_pending_or_active(self) -> bool:
-        """当前是否有待发送或正在按住的 ENTER 脉冲（含两阶段前置等待）。"""
+        """Only Enter counts as a chat pulse."""
+        safe_vks = (VK["ENTER"],)
+        if self._pending_enter_job and VK["ENTER"] in self._pending_enter_job["vks"]:
+            return True
+        if any(vk in self._key_pulse_until for vk in safe_vks):
+            return True
+        return any(any(vk in vks for vk in safe_vks) for vks, _until in self._key_pulse_queue)
+
+    def cancel_pending_enter(self) -> None:
+        """立即取消尚未发送或排队中的 Enter 任务（供改键、解绑聊天或复位时调用）。"""
         enter_vk = VK["ENTER"]
-        if self._pending_enter_job is not None:
-            return True
-        if enter_vk in self._key_pulse_until:
-            return True
-        return any(enter_vk in vks for vks, _until in self._key_pulse_queue)
+        self._pending_enter_job = None
+        self._key_pulse_until.pop(enter_vk, None)
+        self._key_pulse_queue = [
+            (vks, until) for vks, until in self._key_pulse_queue if enter_vk not in vks
+        ]
+        if enter_vk in self._keys:
+            if self._key(enter_vk, False):
+                self._keys.discard(enter_vk)
 
     def _schedule_enter_pulse(self, vks: tuple[int, ...], ts: float, *, alt_requested: bool) -> None:
         """安排包含 ENTER 的按键脉冲，确保与 LALT 释放之间有足够帧间隔，杜绝 Alt+Enter 变视窗。"""
         # 聊天优先于 3D 场景按钮的临时 Alt 解锁任务，立刻取消后者避免争抢 LALT。
-        self._context_alt_job = None
-        self._context_click_target = None
+        self._cancel_context_click()
         alt_down_now = VK["LALT"] in self._keys
         alt_recent = (
             self._lalt_released_at >= 0.0
             and 0.0 <= (ts - self._lalt_released_at) < ENTER_ALT_PRE_DELAY_SECONDS
         )
+        if VK["ESC"] in vks and (alt_down_now or alt_requested or alt_recent):
+            # Esc 场景：Alt+Esc 会切换 Windows 窗口使游戏失焦，风险高于 Enter。
+            # 同帧先真实抬起程序持有的 LALT，再把 Esc 放入本帧脉冲，使 _sync_keys
+            # 的「先松后按」顺序保证 Esc 按下时 LALT 已不在按下态；随后设置宽限
+            # 窗口阻止重按 LALT，杜绝跨帧补发形成 Alt+Esc。
+            if alt_down_now and not self.release_alt(now=ts):
+                self._pending_enter_job = dict(vks=vks, created_at=ts,
+                                               ready_at=ts + ENTER_ALT_PRE_DELAY_SECONDS)
+                return
+            self._enter_alt_suppress_until = max(
+                self._enter_alt_suppress_until,
+                ts + TAP_HOLD_SECONDS + ENTER_ALT_POST_GRACE_SECONDS,
+            )
+            for vk in vks:
+                self._key_pulse_until[vk] = ts + TAP_HOLD_SECONDS
+            self._pending_enter_job = None
+            return
         if alt_down_now or alt_requested or alt_recent:
             ready_at = (
                 ts + ENTER_ALT_PRE_DELAY_SECONDS
                 if (alt_down_now or alt_requested)
                 else self._lalt_released_at + ENTER_ALT_PRE_DELAY_SECONDS
             )
-            self._pending_enter_job = {"vks": vks, "ready_at": ready_at}
+            self._pending_enter_job = {"vks": vks, "ready_at": ready_at, "created_at": ts}
             self._enter_alt_suppress_until = max(
                 self._enter_alt_suppress_until,
                 ready_at + TAP_HOLD_SECONDS + ENTER_ALT_POST_GRACE_SECONDS,
@@ -1348,6 +1829,11 @@ class InputSink:
         job = self._pending_enter_job
         if job is None:
             return
+        created_at = float(job.get("created_at", ts))
+        if ts - created_at > ENTER_PENDING_MAX_AGE_SECONDS:
+            # 超过安全等待窗口（如 LALT 异常未释放）：直接作废，绝不跨场景补发旧 Enter。
+            self._pending_enter_job = None
+            return
         if VK["LALT"] in self._keys:
             # LALT 尚未成功抬起（例如上帧 SendInput 失败），继续顺延等待，绝不带 Alt 发 Enter。
             job["ready_at"] = ts + ENTER_ALT_PRE_DELAY_SECONDS
@@ -1356,7 +1842,14 @@ class InputSink:
             return
         vks = job["vks"]
         self._pending_enter_job = None
-        self._queue_key_pulse(vks, ts + TAP_HOLD_SECONDS)
+        if VK["ESC"] in vks:
+            # Esc 一旦确认 LALT 已抬起且过了安全间隔，就立即在当前帧按下：
+            # 直接写入 _key_pulse_until，使本帧 _sync_keys 即可发出，无需再等一次
+            # 队列启动帧（Enter 保持原两阶段队列语义，避免影响聊天输入时序）。
+            for vk in vks:
+                self._key_pulse_until[vk] = ts + TAP_HOLD_SECONDS
+        else:
+            self._queue_key_pulse(vks, ts + TAP_HOLD_SECONDS)
         self._enter_alt_suppress_until = max(
             self._enter_alt_suppress_until,
             ts + TAP_HOLD_SECONDS + ENTER_ALT_POST_GRACE_SECONDS,
@@ -1365,8 +1858,7 @@ class InputSink:
     def release_alt(self, *, now: float | None = None, suppress_seconds: float = 0.0) -> bool:
         """立即释放 LALT（并取消 3D 场景按钮的临时 Alt 持有），供物理键盘打字/退出鼠标模式调用。"""
         ts = time.monotonic() if now is None else float(now)
-        self._context_alt_job = None
-        self._context_click_target = None
+        self._cancel_context_click()
         if suppress_seconds > 0.0:
             self._enter_alt_suppress_until = max(self._enter_alt_suppress_until, ts + float(suppress_seconds))
         if VK["LALT"] not in self._keys:
@@ -1415,9 +1907,13 @@ class InputSink:
                 self._keys.discard(vk)
                 if vk == VK["LALT"]:
                     self._lalt_released_at = time.monotonic() if ts is None else float(ts)
+        if VK["LALT"] in self._keys:
+            wanted.difference_update((VK["ENTER"], VK["ESC"], VK["Z"]))
         for vk in list(wanted - self._keys):
             if self._key(vk, True):
                 self._keys.add(vk)
+                if self.frame_key_downs is not None:
+                    self.frame_key_downs.add(vk)
 
     def apply_actions(
         self,
@@ -1431,6 +1927,7 @@ class InputSink:
         touch_mouse_dx: float = 0.0,
         touch_mouse_dy: float = 0.0,
         touch_left_tap: bool = False,
+        menu_click: bool = False,
         touch_right_tap: bool = False,
         hold_alt_override: bool = False,
         context_button_right_h: float = CONTEXT_BUTTON_RIGHT_H,
@@ -1440,8 +1937,15 @@ class InputSink:
         now: float | None = None,
     ) -> bool:
         """把解析后的游戏动作与触控板鼠标事件同步到前景窗口。"""
-        ts = time.monotonic() if now is None else now
+        started = time.monotonic()
+        ts = started if now is None else now
+        # 每帧开始重置帧级发送健康度，供建造状态机等按「本帧全部发送成功」判定。
+        self._frame_send_failed = False
+        self.frame_send_error = 0
+        self.frame_clicks.clear()
+        self.frame_key_downs = set()
         if not allow_any_window and not self._is_target_foreground(ts):
+            self.release_reason = "游戏失焦"
             # 失焦时：
             # 1) 取消所有待发送任务（如两阶段延迟 Enter、场景按钮 Alt 等待、脉冲/点击队列），
             #    避免几秒后切回游戏时突然补发旧回车或旧点击；
@@ -1465,26 +1969,33 @@ class InputSink:
                 )
                 continue
             if spec.output in ("WHEEL_UP", "WHEEL_DOWN"):
-                # 点按也按节流发送一格，避免同一组合键的多个别名在同帧重复滚动。
-                if ts >= self._wheel_next_at:
-                    if self._wheel(1 if spec.output == "WHEEL_UP" else -1) is not False:
-                        self._wheel_next_at = ts + WHEEL_REPEAT_SECONDS
+                # 点按滚轮必须每次都产生一格：星订单里快速点两下应该是两格。
+                # 长按的节流 (_wheel_next_at) 只约束「按住不放」的连续滚动，
+                # 绝不能吞掉独立的点按。点按方向由本次动作决定，并同步节流
+                # 基准，避免同帧刚点完又因长按重复多滚一格。
+                direction = 1 if spec.output == "WHEEL_UP" else -1
+                if self._wheel(direction) is not False:
+                    self._wheel_next_at = ts + WHEEL_REPEAT_SECONDS
                 continue
             if spec.output == "mouse_left":
-                self._queue_mouse_click("left")
+                self._queue_mouse_click("left", ts, act_id)
             elif spec.output == "mouse_right":
                 # 冲刺是切换式（点一下开、再点一下关）：每次按下 LB 都必须产生
                 # 一个完整独立的右键 click（down→up），绝不能用 max() 把两次
                 # 点击合并成一次长按——否则「取消冲刺」那次点击会丢失，游戏
                 # 卡在持续冲刺、方向被锁定。
-                self._queue_mouse_click("right")
+                self._queue_mouse_click("right", ts, act_id)
             else:
                 # 单键或组合键（Ctrl+Z / Ctrl+Shift+Z）：组合里所有 VK 同时
                 # 进入脉冲窗口，_sync_keys 一并按住再一并释放。进队列而不是
                 # 直接顺延旧脉冲，保证两次快速连按是两次完整快捷键。
                 vks = resolve_output_vks(spec.output)
                 if vks:
-                    if VK["ENTER"] in vks:
+                    if VK["ENTER"] in vks or VK["ESC"] in vks:
+                        # Enter 与 Esc 都必须与程序持有的 LALT 分离发送：
+                        # Alt+Enter 会切全屏/窗口，Alt+Esc 会切换 Windows 窗口导致游戏失焦。
+                        # _schedule_enter_pulse 内部对任意 vks 通用（先确认 LALT 抬起，
+                        # 跨过安全帧间隔再入队），因此这里对 Esc 同样适用。
                         self._schedule_enter_pulse(
                             vks,
                             ts,
@@ -1494,9 +2005,19 @@ class InputSink:
                         self._queue_key_pulse(vks, ts + TAP_HOLD_SECONDS)
 
         if touch_left_tap:
-            self._queue_mouse_click("left")
+            self._queue_mouse_click("left", ts, "confirm_click" if menu_click else None)
         if touch_right_tap:
-            self._queue_mouse_click("right")
+            self._queue_mouse_click("right", ts)
+
+        # 先于键盘/鼠标按键 SendInput 刷新 500Hz 视角目标速度，避免钓鱼按键（RT 左键、E/Space）
+        # 的同步发送延迟影响视角线程目标更新与看门狗续期。
+        pacer_on = self.pacer_active
+        if pacer_on:
+            self.set_look_velocity(
+                look_x * LOOK_SPEED,
+                -look_y * LOOK_SPEED,
+                allow_any_window=allow_any_window,
+            )
 
         # 2) 汇总本帧需要按住的所有键盘键
         wanted: set[int] = set()
@@ -1511,15 +2032,29 @@ class InputSink:
 
         held_left = False
         held_right = False
+        wheel_held = False
         for act_id in held_actions:
             spec = ACTIONS_BY_ID.get(act_id)
             if spec is None:
                 continue
             if spec.output in ("WHEEL_UP", "WHEEL_DOWN"):
-                # 按住 R1+十字键持续滚动；节流到每 90ms 一格，SendInput 失败不推进时间戳，下一帧重试。
+                wheel_held = True
+                # 按住 R1+十字键持续滚动。首次立即响应，随后渐进加速到 35ms/格；
+                # 快速反向（上/下切换）立即改向并重置节流；松手后由下方重置逻辑清零。
+                direction = 1 if spec.output == "WHEEL_UP" else -1
+                if direction != self._wheel_hold_dir:
+                    # 方向改变或新一轮长按：立即发一格，不继承旧的节流时间戳。
+                    self._wheel_hold_dir = direction
+                    self._wheel_hold_steps = 0
+                    self._wheel_next_at = ts
                 if ts >= self._wheel_next_at:
-                    if self._wheel(1 if spec.output == "WHEEL_UP" else -1) is not False:
-                        self._wheel_next_at = ts + WHEEL_REPEAT_SECONDS
+                    if self._wheel(direction) is not False:
+                        self._wheel_hold_steps += 1
+                        # 渐进加速：步数越多间隔越短，但设下限，避免失控。
+                        step = min(self._wheel_hold_steps - 1, WHEEL_ACCEL_STEPS)
+                        ratio = step / float(WHEEL_ACCEL_STEPS)
+                        interval = WHEEL_REPEAT_SECONDS + (WHEEL_REPEAT_MIN_SECONDS - WHEEL_REPEAT_SECONDS) * ratio
+                        self._wheel_next_at = ts + interval
                 continue
             if spec.output == "mouse_left":
                 held_left = True
@@ -1528,6 +2063,12 @@ class InputSink:
             else:
                 wanted.update(resolve_output_vks(spec.output))
 
+        if not wheel_held:
+            # 松开滚轮组合键后立即清零长按状态：下一次按下从 90ms 起步并立即响应，
+            # 不继承上次的加速档位，也不产生松手后继续滚动的惯性。
+            self._wheel_hold_dir = 0
+            self._wheel_hold_steps = 0
+
         # 3D 锁光标场景按钮状态机：期间保持 LALT 按住，等点击释放后再自动松开。
         context_alt_hold = self._advance_context_alt_job(ts)
         # 推进两阶段聊天 Enter：只有在 LALT 已确认松开且跨过安全帧间隔后才会入队 ENTER。
@@ -1535,7 +2076,11 @@ class InputSink:
         # 仅触控板鼠标模式（DualSense）与 R3 鼠标模式自动按住 Alt 显现游戏内光标。
         if hold_alt_override or context_alt_hold:
             wanted.add(VK["LALT"])
-        if ts < self._enter_alt_suppress_until or self._enter_is_pending_or_active():
+        if "meal" in held_actions:
+            self._enter_alt_suppress_until = max(self._enter_alt_suppress_until, ts + .06)
+        if (ts < self._enter_alt_suppress_until or self._enter_is_pending_or_active()
+                or self._pending_enter_job or VK["ESC"] in self._key_pulse_until
+                or any(VK["ESC"] in keys for keys, _ in self._key_pulse_queue)):
             # 聊天 Enter 的前置等待、排队、按下→松开及后置宽限窗口内 Alt 必须全程保持抬起，
             # 否则系统会把它当成 Alt+Enter（游戏全屏/窗口切换），聊天输入框收不到回车。
             wanted.discard(VK["LALT"])
@@ -1548,7 +2093,7 @@ class InputSink:
             if ts < until:
                 wanted.add(vk)
             else:
-                if vk == VK["ENTER"]:
+                if vk in (VK["ENTER"], VK["ESC"]):
                     self._enter_alt_suppress_until = max(
                         self._enter_alt_suppress_until,
                         ts + ENTER_ALT_POST_GRACE_SECONDS,
@@ -1560,22 +2105,27 @@ class InputSink:
             wanted.discard(VK["LALT"])
 
         self._sync_keys(wanted, ts=ts)
+        # 从 LALT 成功按下时起算解锁等待窗口。
+        if self._context_alt_job is not None and self._context_alt_job.get("phase") == "alt_wait":
+            if VK["LALT"] in self._keys and self._context_alt_job.get("alt_confirmed_at") is None:
+                self._context_alt_job["alt_confirmed_at"] = float(ts)
+                self._context_alt_job["until"] = float(ts) + CONTEXT_ALT_WAIT_SECONDS
 
         # 3) 鼠标左右键同步：hold 持续按住 + 切换式 click 队列统一由状态机处理。
         # 每次 tap 生成一对独立的 down→up，连点次数与真实点按一致（冲刺开关不丢帧）。
-        self._sync_mouse_clicks("left", ts, held_left)
-        self._sync_mouse_clicks("right", ts, held_right)
+        # 同帧定位、键盘或另一侧鼠标发送也可能阻塞。待发点击按实际经过时间复核期限。
+        left_ts = ts + max(0., time.monotonic() - started) if self._left_clicks_pending else ts
+        self._sync_mouse_clicks("left", left_ts, held_left)
+        right_ts = ts + max(0., time.monotonic() - started) if self._right_clicks_pending else ts
+        self._sync_mouse_clicks("right", right_ts, held_right)
 
         # 4) 右摇杆 / 触控板鼠标：
-        # - 运行时启用 500Hz 微步投递器时，右摇杆角速度交由独立高频线程以 2ms 步进平滑输出，
-        #   彻底消除 120Hz 发送频率与 60/144/165/240Hz 游戏渲染帧率的拍频卡顿；
+        # - 运行时启用 500Hz 微步投递器时，右摇杆角速度已提前交由独立高频线程以 2ms 步进平滑输出；
         # - 未启动投递器时（如同步单测），保持原同步按帧投递逻辑。
-        if self.pacer_active:
-            self.set_look_velocity(
-                look_x * LOOK_SPEED,
-                -look_y * LOOK_SPEED,
-                allow_any_window=allow_any_window,
-            )
+        if not pacer_on and any(t.is_alive() for t in self._pacer_old_threads):
+            # A stalled native send must never pull the mapping loop into the same call.
+            delta_x = delta_y = 0.0
+        elif pacer_on:
             delta_x = touch_mouse_dx
             delta_y = touch_mouse_dy
         else:
@@ -1584,27 +2134,42 @@ class InputSink:
             delta_x = look_dx + touch_mouse_dx
             delta_y = look_dy + touch_mouse_dy
 
-        # 仅在输入方向真正翻转时丢弃不足 1px 的残余（累加前判定），消除
-        # 「推了半天才转」的换向迟滞。不能看 carry 的符号：抖动会让 carry
-        # 短暂变成与输入相反的「欠债」，那是必须保留的量化误差，清掉就会
-        # 破坏平均速率守恒。静止帧不清尾 —— _quantize_axis 对 delta==0
-        # 不抖动，残余本来就不会被发出。
-        if abs(self._carry_x) < 1.0 and self._last_delta_x * delta_x < 0.0:
+        # 确定性四舍五入 + 小数余量累加器：
+        # - 输入归零时清理残留小数余量，防止下次起手瞬跳；
+        # - 方向翻转时清零旧方向余量，消除换向迟滞；
+        # - 正常连续输入严格保持 total = delta + rem, out = round(total), rem = total - out。
+        if delta_x == 0.0 and delta_y == 0.0:
             self._carry_x = 0.0
-        if abs(self._carry_y) < 1.0 and self._last_delta_y * delta_y < 0.0:
             self._carry_y = 0.0
-        self._last_delta_x = delta_x
-        self._last_delta_y = delta_y
-        self._carry_x += delta_x
-        self._carry_y += delta_y
+            self._last_delta_x = 0.0
+            self._last_delta_y = 0.0
+            return True
 
-        # x / y 用相差半周期的相位，避免两轴同时凑整形成对角 1px 跳。
-        self._dither_phase = (self._dither_phase + _DITHER_STEP) % 1.0
-        dx = _quantize_axis(self._carry_x, delta_x, self._dither_phase)
-        dy = _quantize_axis(self._carry_y, delta_y, (self._dither_phase + 0.5) % 1.0)
+        if delta_x == 0.0:
+            self._carry_x = 0.0
+            self._last_delta_x = 0.0
+            dx = 0
+        else:
+            if self._last_delta_x * delta_x < 0.0:
+                self._carry_x = 0.0
+            self._last_delta_x = delta_x
+            total_x = self._carry_x + delta_x
+            dx = _quantize_axis(total_x, delta_x)
+            self._carry_x = total_x - dx
+
+        if delta_y == 0.0:
+            self._carry_y = 0.0
+            self._last_delta_y = 0.0
+            dy = 0
+        else:
+            if self._last_delta_y * delta_y < 0.0:
+                self._carry_y = 0.0
+            self._last_delta_y = delta_y
+            total_y = self._carry_y + delta_y
+            dy = _quantize_axis(total_y, delta_y)
+            self._carry_y = total_y - dy
+
         if dx or dy:
-            self._carry_x -= dx
-            self._carry_y -= dy
             self._move(dx, dy)
         return True
 
@@ -1655,8 +2220,9 @@ class InputSink:
         self._pending_enter_job = None
         self._left_pulse_until = 0.0
         self._right_pulse_until = 0.0
-        self._left_clicks_pending = 0
-        self._right_clicks_pending = 0
+        for queue in self._clicks.values():
+            queue.clear()
+        self.frame_clicks.clear()
         self._left_click_released_at = 0.0
         self._right_click_released_at = 0.0
         if self._left and self._mouse_button("left", False):
@@ -1667,15 +2233,16 @@ class InputSink:
             self._middle = False
         self._carry_x = 0.0
         self._carry_y = 0.0
-        self._dither_phase = 0.0
         self._last_delta_x = 0.0
         self._last_delta_y = 0.0
         self.set_look_velocity(0.0, 0.0)
         self._fg_ok_until = 0.0
         self._enter_alt_suppress_until = 0.0
-        self._context_click_target = None
-        self._context_alt_job = None
+        self._cancel_context_click()
         self._wheel_next_at = 0.0  # 暂停 / 失焦后解除节流，恢复时第一帧即可滚动
+        self._wheel_hold_dir = 0  # 清理长按方向/档位，避免失焦后残留惯性
+        self._wheel_hold_steps = 0
+        self._wheel_tap_queue.clear()
         self.active = False
 
     def pulse(self, vk: int, seconds: float = 0.06) -> None:

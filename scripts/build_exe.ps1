@@ -2,6 +2,7 @@ param(
     [switch]$NoAdmin,
     [switch]$Lite,
     [string]$OutputDirectory,
+    [switch]$SkipNativeBuild,
     [ValidateSet('None', 'AutoInject', 'NoInject')]
     [string]$NativeVariant = 'None'
 )
@@ -44,6 +45,30 @@ if ($Lite) {
 $Icon = Join-Path $Root "assets\petitpad.ico"
 if (!(Test-Path -LiteralPath $Icon)) { throw "Application icon not found: $Icon" }
 
+# Keep Explorer's File version and Product version in sync with --build-info.
+$VersionSource = Get-Content -LiteralPath (Join-Path $StagePackage "__init__.py") -Raw
+if ($VersionSource -notmatch '(?m)^__version__\s*=\s*"(\d+\.\d+\.\d+)"') {
+    throw "Expected a numeric PetitPad version in gamepad/__init__.py"
+}
+$AppVersion = $Matches[1]
+$VersionTuple = ($AppVersion -replace '\.', ', ') + ', 0'
+$VersionFile = Join-Path $BuildDir "version.txt"
+@"
+VSVersionInfo(
+    ffi=FixedFileInfo(filevers=($VersionTuple), prodvers=($VersionTuple),
+                      mask=0x3f, flags=0, OS=0x40004, fileType=1, subtype=0, date=(0, 0)),
+    kids=[
+        StringFileInfo([StringTable('080404B0', [
+            StringStruct('FileDescription', 'PetitPad'),
+            StringStruct('FileVersion', '$AppVersion'),
+            StringStruct('OriginalFilename', '$Name.exe'),
+            StringStruct('ProductName', 'PetitPad'),
+            StringStruct('ProductVersion', '$AppVersion')
+        ])]),
+        VarFileInfo([VarStruct('Translation', [2052, 1200])])
+    ])
+"@ | Set-Content -LiteralPath $VersionFile -Encoding Ascii
+
 $pyiArgs = @(
     "-m", "PyInstaller",
     "--noconfirm",
@@ -51,13 +76,18 @@ $pyiArgs = @(
     "--windowed",
     "--name", $Name,
     "--icon", $Icon,
+    "--version-file", $VersionFile,
     "--distpath", $BuildOutput,
     "--workpath", (Join-Path $BuildDir "pyinstaller"),
     "--specpath", $BuildDir
 )
 
-& (Join-Path $PSScriptRoot "build_haptic_native.ps1")
-$pyiArgs += @("--add-binary", ((Join-Path $Root "build\haptics\PetitAudio.dll") + ";."))
+if (-not $SkipNativeBuild) {
+    & (Join-Path $PSScriptRoot "build_haptic_native.ps1")
+}
+$NativeDll = Join-Path $Root "build\haptics\PetitAudio.dll"
+if (!(Test-Path -LiteralPath $NativeDll)) { throw "PetitAudio.dll not found: $NativeDll" }
+$pyiArgs += @("--add-binary", ($NativeDll + ";."))
 $pyiArgs += @("--add-data", ((Join-Path $Root "assets\haptics") + ";assets/haptics"))
 $UiFiles = @("index.html", "workbench.css", "workbench-api.js", "workbench.js", "feedback.js", "feedback.css")
 foreach ($UiFile in $UiFiles) {
