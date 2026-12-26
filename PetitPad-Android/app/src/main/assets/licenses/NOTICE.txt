@@ -1,0 +1,19 @@
+PetitPad Android third-party notices
+
+libadb-android 3.1.1, copyright 2021 Muntashir Al-Islam. Apache-2.0.
+https://github.com/MuntashirAkon/libadb-android/tree/3.1.1
+
+Spake2-Android 2.2.1, copyright 2021 Muntashir Al-Islam. LGPL-3.0.
+The unmodified library is used for local wireless debugging pairing.
+Source and build files https://github.com/MuntashirAkon/spake2-java/tree/2.2.1
+See SPAKE2.txt and GPL.txt. Modification of this library and reverse engineering
+for debugging those modifications are permitted.
+
+Conscrypt Android 2.5.3, Apache-2.0. See Conscrypt.txt and Apache.txt.
+https://github.com/google/conscrypt/tree/2.5.3
+
+Bouncy Castle 1.81. See BouncyCastle.txt.
+https://www.bouncycastle.org/
+
+Shizuku API and Provider 13.1.5, MIT. See ShizukuAPI.txt.
+https://github.com/RikkaApps/Shizuku-API

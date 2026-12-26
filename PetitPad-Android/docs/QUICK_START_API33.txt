@@ -1,0 +1,27 @@
+12-16 02:43:15.779  2181  2181 I PadInput: UserService UID 2000 · PID 2263 · INJECT_EVENTS 已授予 · IInputManager 可用
+12-16 02:43:23.572  2060  2060 I PadReceiver: 529300 DOWN W +0ms ×0 meta=0 dt=529300 src=257 dev=-1 held=[51]
+12-16 02:43:24.050  2060  2060 I PadReceiver: 529793 DOWN BUTTON_A +0ms ×0 meta=0 dt=529793 src=1281 dev=17 held=[51, 96]
+12-16 02:43:24.052  2060  2060 I PadReceiver: 529795 DOWN SPACE +0ms ×0 meta=0 dt=529795 src=257 dev=-1 held=[51, 96, 62]
+12-16 02:43:24.452  2060  2060 I PadReceiver: 530194 UP BUTTON_A +401ms ×0 meta=0 dt=529793 src=1281 dev=17 held=[51, 62]
+12-16 02:43:24.453  2060  2060 I PadReceiver: 530194 UP SPACE +399ms ×0 meta=0 dt=529795 src=257 dev=-1 held=[51]
+12-16 02:43:24.871  2060  2060 I PadReceiver: 530594 UP W +1294ms ×0 meta=0 dt=529300 src=257 dev=-1 held=[]
+12-16 02:43:25.151  2060  2060 I PadReceiver: 530894 DOWN BUTTON_X +0ms ×0 meta=0 dt=530894 src=1281 dev=17 held=[99]
+12-16 02:43:25.152  2060  2060 I PadReceiver: 530895 DOWN F +0ms ×0 meta=0 dt=530895 src=257 dev=-1 held=[99, 34]
+12-16 02:43:25.451  2060  2060 I PadReceiver: 531194 UP BUTTON_X +300ms ×0 meta=0 dt=530894 src=1281 dev=17 held=[34]
+12-16 02:43:25.452  2060  2060 I PadReceiver: 531195 UP F +300ms ×0 meta=0 dt=530895 src=257 dev=-1 held=[]
+12-16 02:43:25.770  2060  2060 I PadReceiver: 531496 DOWN S +0ms ×0 meta=0 dt=531496 src=257 dev=-1 held=[47]
+12-16 02:43:26.820  2181  2181 W PadInput: 手柄已断开，已停止映射
+12-16 02:43:26.843  2060  2060 I PadReceiver: 532587 UP S +1091ms ×0 meta=0 dt=531496 src=257 dev=-1 held=[]
+12-16 02:43:26.845  2181  2181 I PadInput: 已断开输入服务
+12-16 02:43:46.632  2181  2181 I PadInput: 正在连接输入服务
+12-16 02:43:47.073  2181  2181 I PadInput: UserService UID 2000 · PID 2356 · INJECT_EVENTS 已授予 · IInputManager 可用
+12-16 02:43:51.347  2181  2181 I PadInput: 已断开输入服务
+12-16 02:44:14.145  2181  2181 I PadInput: 正在连接输入服务
+12-16 02:44:14.741  2181  2181 I PadInput: UserService UID 2000 · PID 2527 · INJECT_EVENTS 已授予 · IInputManager 可用
+12-16 02:44:17.435  2060  2060 I PadReceiver: 583172 DOWN W +0ms ×0 meta=0 dt=583172 src=257 dev=-1 held=[51]
+12-16 02:44:17.437  2060  2060 I PadReceiver: 583179 UP W +7ms ×0 meta=0 dt=583172 src=257 dev=-1 held=[]
+12-16 02:44:17.512  2060  2060 I PadReceiver: 583256 DOWN F +0ms ×0 meta=0 dt=583256 src=257 dev=-1 held=[34]
+12-16 02:44:17.514  2060  2060 I PadReceiver: 583259 UP F +3ms ×0 meta=0 dt=583256 src=257 dev=-1 held=[]
+12-16 02:44:17.611  2060  2060 I PadReceiver: 583352 DOWN SPACE +0ms ×0 meta=0 dt=583352 src=257 dev=-1 held=[62]
+12-16 02:44:17.613  2060  2060 I PadReceiver: 583357 UP SPACE +5ms ×0 meta=0 dt=583352 src=257 dev=-1 held=[]
+12-16 02:44:17.812  2181  2181 I PadInput: 已断开输入服务

@@ -1,0 +1,8 @@
+12-15 20:35:40.976  2934  2934 I PadReceiver: 470246 DOWN W +0ms ×0 meta=0 dt=470246 src=257 dev=-1 held=[51]
+12-15 20:35:41.925  2934  2934 I PadReceiver: 471200 UP W +954ms ×0 meta=0 dt=470246 src=257 dev=-1 held=[]
+12-15 20:36:49.100  2934  2934 I PadReceiver: 538360 DOWN SHIFT_LEFT +0ms ×0 meta=65 dt=538360 src=257 dev=-1 held=[59]
+12-15 20:36:49.145  2934  2934 I PadReceiver: 538402 DOWN Q +0ms ×0 meta=65 dt=538402 src=257 dev=-1 held=[59, 45]
+12-15 20:36:49.579  2934  2934 I PadReceiver: 538852 DOWN Q +450ms ×1 meta=65 dt=538402 src=257 dev=-1 held=[59, 45]
+12-15 20:36:49.678  2934  2934 I PadReceiver: 538951 DOWN Q +549ms ×2 meta=65 dt=538402 src=257 dev=-1 held=[59, 45]
+12-15 20:36:49.781  2934  2934 I PadReceiver: 539041 UP Q +639ms ×0 meta=65 dt=538402 src=257 dev=-1 held=[59]
+12-15 20:36:49.889  2934  2934 I PadReceiver: 539163 UP SHIFT_LEFT +803ms ×0 meta=0 dt=538360 src=257 dev=-1 held=[]

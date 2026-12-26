@@ -1,0 +1,70 @@
+--------- beginning of main
+
+210395775 DOWN W +0ms ×0 meta=0 dt=210395775 src=257 dev=-1 held=[51]
+
+210396229 DOWN W +454ms ×1 meta=0 dt=210395775 src=257 dev=-1 held=[51]
+
+210396329 DOWN W +554ms ×2 meta=0 dt=210395775 src=257 dev=-1 held=[51]
+
+210396427 DOWN W +652ms ×3 meta=0 dt=210395775 src=257 dev=-1 held=[51]
+
+210396511 UP W +736ms ×0 meta=0 dt=210395775 src=257 dev=-1 held=[]
+
+210396604 DOWN W +0ms ×0 meta=0 dt=210396604 src=257 dev=-1 held=[51]
+
+210396647 DOWN SHIFT_LEFT +0ms ×0 meta=65 dt=210396647 src=257 dev=-1 held=[51, 59]
+
+210396698 UP W +94ms ×0 meta=65 dt=210396604 src=257 dev=-1 held=[59]
+
+210396745 UP SHIFT_LEFT +98ms ×0 meta=0 dt=210396647 src=257 dev=-1 held=[]
+
+210396851 DOWN W +0ms ×0 meta=0 dt=210396851 src=257 dev=-1 held=[51]
+
+210396855 UP W +4ms ×0 meta=0 dt=210396851 src=257 dev=-1 held=[]
+
+210396876 DOWN A +0ms ×0 meta=0 dt=210396876 src=257 dev=-1 held=[29]
+
+210396880 UP A +4ms ×0 meta=0 dt=210396876 src=257 dev=-1 held=[]
+
+210396913 DOWN S +0ms ×0 meta=0 dt=210396913 src=257 dev=-1 held=[47]
+
+210396919 UP S +6ms ×0 meta=0 dt=210396913 src=257 dev=-1 held=[]
+
+210396941 DOWN D +0ms ×0 meta=0 dt=210396941 src=257 dev=-1 held=[32]
+
+210396947 UP D +6ms ×0 meta=0 dt=210396941 src=257 dev=-1 held=[]
+
+210396975 DOWN SPACE +0ms ×0 meta=0 dt=210396975 src=257 dev=-1 held=[62]
+
+210396979 UP SPACE +4ms ×0 meta=0 dt=210396975 src=257 dev=-1 held=[]
+
+210397013 DOWN SHIFT_LEFT +0ms ×0 meta=65 dt=210397013 src=257 dev=-1 held=[59]
+
+210397018 UP SHIFT_LEFT +5ms ×0 meta=0 dt=210397013 src=257 dev=-1 held=[]
+
+210397056 DOWN CTRL_LEFT +0ms ×0 meta=12288 dt=210397056 src=257 dev=-1 held=[113]
+
+210397062 UP CTRL_LEFT +6ms ×0 meta=0 dt=210397056 src=257 dev=-1 held=[]
+
+210397104 DOWN ALT_LEFT +0ms ×0 meta=18 dt=210397104 src=257 dev=-1 held=[57]
+
+210397109 UP ALT_LEFT +5ms ×0 meta=0 dt=210397104 src=257 dev=-1 held=[]
+
+210397144 DOWN ENTER +0ms ×0 meta=0 dt=210397144 src=257 dev=-1 held=[66]
+
+210397151 UP ENTER +7ms ×0 meta=0 dt=210397144 src=257 dev=-1 held=[]
+
+210397193 DOWN ESCAPE +0ms ×0 meta=0 dt=210397193 src=257 dev=-1 held=[111]
+
+210397199 UP ESCAPE +6ms ×0 meta=0 dt=210397193 src=257 dev=-1 held=[]
+
+210397240 DOWN TAB +0ms ×0 meta=0 dt=210397240 src=257 dev=-1 held=[61]
+
+210397247 UP TAB +7ms ×0 meta=0 dt=210397240 src=257 dev=-1 held=[]
+
+210397351 DOWN A +0ms ×0 meta=0 dt=210397351 src=257 dev=-1 held=[29]
+
+210397497 UP A +146ms ×0 meta=0 dt=210397351 src=257 dev=-1 held=[]
+
+
+P1 PASS

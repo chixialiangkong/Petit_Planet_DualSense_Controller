@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Petit Planet</string>
+    <string name="service_name">Petit Planet 手柄映射服务</string>
+    <string name="service_summary">Android 14+ 免调试手柄触控映射，仅在目标游戏前台工作</string>
+    <string name="service_description">仅在《星布谷地》或用户选定的目标游戏处于前台时监听实体手柄按键与摇杆并派发触控手势。不读取任何应用的界面文本、聊天记录或隐私内容。</string>
+</resources>
